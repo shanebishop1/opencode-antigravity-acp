@@ -5760,3 +5760,184 @@ describe("Core harness reliability: trailing user batches, attachments, steer sa
     await bridge.disposeAll()
   })
 })
+
+describe("/goal generate handoff keeps the newest turns next to a large checkpoint", () => {
+  const checkpointOf = (bodyChars: number, latest: string) =>
+    [
+      "<conversation-checkpoint>",
+      "<summary>KEY OBJECTIVE: finish the agreed plan</summary>",
+      "<recent-context>",
+      "OLDER ".repeat(Math.ceil(bodyChars / 6)),
+      latest,
+      "</recent-context>",
+      "</conversation-checkpoint>",
+    ].join("\n")
+  const historyText = (blocks: any[]) => (blocks[0]?.type === "text" ? String(blocks[0].text) : "")
+
+  test("generate (/goal) requests keep a 6.5k evidence turn after a 13k checkpoint", async () => {
+    // Sizes from the stalled session: a ~12.9k compaction checkpoint, then the
+    // assistant's ~6.5k verbatim-evidence turn, then ~10k of later turns. The
+    // old 24k generate budget evicted the evidence turn, so the /goal judge
+    // never saw it and kept asking for evidence already given.
+    const captured: any[][] = []
+    const makeFakeProc = (opts: any) => {
+      const proc: any = {
+        isClosed: false,
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "acp-goal-judge" }),
+        resumeSession: async (p: any) => ({ sessionId: p.sessionId }),
+        setModel: async () => {},
+        setMode: async () => {},
+        setConfigOption: async () => {},
+        closeSession: async () => {},
+        notifyCancel: () => {},
+        cancel: async () => {},
+        prompt: async (sid: string, blocks: any[]) => {
+          captured.push(blocks)
+          opts.onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "{}" } })
+          return { stopReason: "end_turn" }
+        },
+        dispose: async () => {},
+      }
+      return proc
+    }
+    const bridge = new SessionBridgeManager(makeMockCtx(undefined, { codeMode: false }), "/tmp/acp-test-dir", undefined, {
+      createProc: makeFakeProc,
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const checkpoint = checkpointOf(12_700, "LATEST USER MESSAGE: run the plan")
+    const evidence = `VERBATIM-EVIDENCE-START ${"evidence ".repeat(720)}`
+    const res = await lm.doStream({
+      prompt: [
+        { role: "system", content: "You judge whether the goal is met." },
+        { role: "user", content: [{ type: "text", text: checkpoint }] },
+        { role: "assistant", content: [{ type: "text", text: evidence }] },
+        { role: "user", content: [{ type: "text", text: "Continue working toward the active goal. ".repeat(60) }] },
+        { role: "assistant", content: [{ type: "text", text: "Later status update. ".repeat(400) }] },
+        { role: "user", content: [{ type: "text", text: "Reply with one line of JSON." }] },
+      ],
+      headers: { "x-opencode-session-id": "ses-goal", "x-opencode-request-kind": "generate" },
+    } as any)
+    await readAllParts(res.stream)
+    expect(captured.length).toBe(1)
+    const sent = captured[0].map((b: any) => (b.type === "text" ? b.text : "")).join("\n")
+    expect(checkpoint.length).toBeGreaterThan(12_500)
+    expect(evidence.length).toBeGreaterThan(6_400)
+    expect(sent).toContain("KEY OBJECTIVE: finish the agreed plan")
+    expect(sent).toContain(evidence.trim()) // history text is trimmed
+    expect(sent).toContain("Later status update.")
+    await bridge.disposeAll()
+  })
+
+  test("a checkpoint over 40% of the budget is trimmed instead of evicting the newest turn", () => {
+    const checkpoint = checkpointOf(7_000, "LATEST USER MESSAGE: keep going")
+    const newest = `NEWEST-TURN ${"n".repeat(4_000)}`
+    const blocks = buildTextOnlyHandoffPromptBlocks(
+      [
+        { role: "user", content: [{ type: "text", text: checkpoint }] },
+        { role: "assistant", content: [{ type: "text", text: newest }] },
+        { role: "user", content: [{ type: "text", text: "final prompt" }] },
+      ] as any,
+      { maxChars: 10_000 },
+    )
+    const hist = historyText(blocks)
+    expect(hist).toContain("NEWEST-TURN")
+    expect(hist).toContain("<summary>KEY OBJECTIVE: finish the agreed plan</summary>")
+    expect(hist).toContain("LATEST USER MESSAGE: keep going")
+    expect(hist).toContain("[truncated]")
+    expect(hist.length).toBeLessThanOrEqual(10_000)
+  })
+
+  test("a long summary survives the checkpoint trim intact", () => {
+    const longSummary = `KEY OBJECTIVE: ${"s".repeat(5_000)} END-OF-SUMMARY`
+    const checkpoint = [
+      "<conversation-checkpoint>",
+      `<summary>${longSummary}</summary>`,
+      "<recent-context>",
+      "OLDER ".repeat(1_000),
+      "LATEST USER MESSAGE: keep going",
+      "</recent-context>",
+      "</conversation-checkpoint>",
+    ].join("\n")
+    const blocks = buildTextOnlyHandoffPromptBlocks(
+      [
+        { role: "user", content: [{ type: "text", text: checkpoint }] },
+        { role: "assistant", content: [{ type: "text", text: `NEWEST-TURN ${"n".repeat(7_000)}` }] },
+        { role: "user", content: [{ type: "text", text: "final prompt" }] },
+      ] as any,
+      { maxChars: 12_000 },
+    )
+    const hist = historyText(blocks)
+    expect(hist).toContain(`<summary>${longSummary}</summary>`)
+    expect(hist).toContain("LATEST USER MESSAGE: keep going")
+    expect(hist).toContain("NEWEST-TURN")
+    expect(hist.length).toBeLessThanOrEqual(12_000)
+  })
+
+  test("other checkpoint forms are not cut by the checkpoint trim", () => {
+    const summary = `[Prior conversation summary]\n${"p".repeat(6_000)} SUMMARY-TAIL`
+    const blocks = buildTextOnlyHandoffPromptBlocks(
+      [
+        { role: "user", content: [{ type: "text", text: summary }] },
+        { role: "assistant", content: [{ type: "text", text: `OLDER-TURN ${"n".repeat(1_000)}` }] },
+        { role: "assistant", content: [{ type: "text", text: `NEWEST-TURN ${"m".repeat(3_000)}` }] },
+        { role: "user", content: [{ type: "text", text: "final prompt" }] },
+      ] as any,
+      { maxChars: 9_000 },
+    )
+    const hist = historyText(blocks)
+    expect(hist).toContain("SUMMARY-TAIL")
+    expect(hist.length).toBeLessThanOrEqual(9_000)
+  })
+
+  test("a checkpoint that fits is left whole", () => {
+    const checkpoint = checkpointOf(7_000, "LATEST USER MESSAGE: keep going")
+    const blocks = buildTextOnlyHandoffPromptBlocks(
+      [
+        { role: "user", content: [{ type: "text", text: checkpoint }] },
+        { role: "assistant", content: [{ type: "text", text: "short newest" }] },
+        { role: "user", content: [{ type: "text", text: "final prompt" }] },
+      ] as any,
+      { maxChars: 10_000 },
+    )
+    const hist = historyText(blocks)
+    expect(hist).toContain(checkpoint)
+    expect(hist).not.toContain("[truncated]")
+  })
+
+  test("an oversized newest turn after the checkpoint is trimmed, not dropped", () => {
+    const checkpoint = checkpointOf(800, "LATEST USER MESSAGE: keep going")
+    const newest = `NEWEST-HEAD ${"x".repeat(8_000)}`
+    const blocks = buildTextOnlyHandoffPromptBlocks(
+      [
+        { role: "user", content: [{ type: "text", text: checkpoint }] },
+        { role: "assistant", content: [{ type: "text", text: newest }] },
+        { role: "user", content: [{ type: "text", text: "final prompt" }] },
+      ] as any,
+      { maxChars: 5_000 },
+    )
+    const hist = historyText(blocks)
+    expect(hist).toContain("KEY OBJECTIVE: finish the agreed plan")
+    expect(hist).toContain("NEWEST-HEAD")
+    expect(hist).toContain("[truncated]")
+    expect(hist.length).toBeLessThanOrEqual(5_000)
+  })
+
+  test("tiny budgets never throw and still end with the latest user prompt", () => {
+    for (const maxChars of [0, 50, TEXT_ONLY_HANDOFF_HEADER.length + 5, TEXT_ONLY_HANDOFF_HEADER.length + 40, 200]) {
+      const blocks = buildTextOnlyHandoffPromptBlocks(
+        [
+          { role: "user", content: [{ type: "text", text: checkpointOf(500, "LATEST") }] },
+          { role: "assistant", content: [{ type: "text", text: "y".repeat(300) }] },
+          { role: "user", content: [{ type: "text", text: "final prompt" }] },
+        ] as any,
+        { maxChars },
+      )
+      const last = blocks[blocks.length - 1]
+      expect(last.type === "text" ? last.text : "").toContain("final prompt")
+      const hist = blocks.length > 1 ? historyText(blocks) : ""
+      expect(hist.length).toBeLessThanOrEqual(maxChars)
+    }
+  })
+})

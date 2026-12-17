@@ -786,6 +786,13 @@ export const TEXT_ONLY_HANDOFF_HEADER =
 /** Appended when a single over-budget history line must be cut to fit. */
 const HANDOFF_TRUNCATION_MARKER = "\n... [truncated]"
 
+/**
+ * Share of the history budget the pinned checkpoint may keep when it would
+ * otherwise push the newest turns out. A checkpoint is trimmed (summary kept,
+ * newest recent-context kept) only as far as needed, and never below this.
+ */
+const CHECKPOINT_BUDGET_SHARE = 0.4
+
 function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
   const chunks: string[] = []
   for (const part of msg.content) {
@@ -868,7 +875,38 @@ export function buildTextOnlyHandoffPromptBlocks(
       break
     }
   }
+  // A large checkpoint must not evict the turns that came after it: trim it to
+  // the room those turns leave, but keep at least CHECKPOINT_BUDGET_SHARE.
+  // Only the <conversation-checkpoint> form keeps its summary and newest context
+  // when trimmed; other checkpoint forms are left whole, as before.
+  const pinnedLine = pinnedCheckpointIdx === -1 ? "" : lines[pinnedCheckpointIdx]
+  const trimmableCheckpoint = pinnedLine.includes("<conversation-checkpoint>") && pinnedLine.includes("</summary>")
+  if (trimmableCheckpoint && pinnedCheckpointIdx < lines.length - 1 && total > budget) {
+    const afterTotal = lines.slice(pinnedCheckpointIdx + 1).reduce((sum, l) => sum + l.length + 2, 0)
+    const checkpoint = lines[pinnedCheckpointIdx]
+    // Never cut into <summary>: leave room for it plus a short recent-context tail.
+    const summaryEnd = checkpoint.indexOf("</summary>")
+    const summaryRoom = summaryEnd + "</summary>".length + HANDOFF_TRUNCATION_MARKER.length + 2 + 128
+    const checkpointCap = Math.max(Math.floor(budget * CHECKPOINT_BUDGET_SHARE), budget - afterTotal, summaryRoom)
+    if (checkpoint.length + 2 > checkpointCap) {
+      const trimmed = trimOverBudgetLine(checkpoint, checkpointCap)
+      if (trimmed !== undefined) {
+        lines[pinnedCheckpointIdx] = trimmed
+        total -= checkpoint.length - trimmed.length
+      }
+    }
+  }
   while (lines.length > 1 && total > budget) {
+    // Only the checkpoint and the newest turn are left: cut the newest turn to
+    // fit rather than dropping it. Fall back to dropping it when no room is left.
+    if (pinnedCheckpointIdx === 0 && lines.length === 2) {
+      const trimmed = trimOverBudgetLine(lines[1], budget - (lines[0].length + 2))
+      if (trimmed !== undefined) {
+        total -= lines[1].length - trimmed.length
+        lines[1] = trimmed
+        break
+      }
+    }
     const dropIdx =
       pinnedCheckpointIdx === 0 && lines.length > 1 ? 1 : 0
     const [dropped] = lines.splice(dropIdx, 1)

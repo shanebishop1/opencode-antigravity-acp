@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { Effect } from "effect"
 import fs from "node:fs"
 import os from "node:os"
@@ -73,6 +73,18 @@ async function consumeStream(stream: ReadableStream<any>): Promise<any[]> {
   }
   return parts
 }
+
+// A real ~/.config/opencode/antigravity-acp-preamble.md must not leak into
+// prompt assertions (plugin.test.ts and host-agent.test.ts do the same).
+let previousPreamble: string | undefined
+beforeEach(() => {
+  previousPreamble = process.env.ANTIGRAVITY_ACP_PREAMBLE
+  process.env.ANTIGRAVITY_ACP_PREAMBLE = "off"
+})
+afterEach(() => {
+  if (previousPreamble === undefined) delete process.env.ANTIGRAVITY_ACP_PREAMBLE
+  else process.env.ANTIGRAVITY_ACP_PREAMBLE = previousPreamble
+})
 
 describe("City session environment & --gemini-dir isolation", () => {
   test("resolveAgyGeminiDir and buildAgySpawnEnv preserve isolated City HOME/XDG while passing --gemini-dir", () => {

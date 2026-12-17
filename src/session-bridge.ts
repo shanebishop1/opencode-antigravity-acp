@@ -3509,7 +3509,10 @@ export class SessionBridgeManager {
     const systemTexts = options.prompt
       .filter((m) => m.role === "system" && typeof m.content === "string" && m.content.trim().length > 0)
       .map((m) => String(m.content).trim())
-    const ephemeralMaxChars = requestKind === "compaction" ? 128_000 : 24_000
+    // `generate` carries /goal judging and /btw: the judge must see the newest
+    // evidence turns, so it gets the same room as a post-compaction handoff.
+    const ephemeralMaxChars =
+      requestKind === "compaction" ? 128_000 : requestKind === "generate" ? 96_000 : 24_000
     const promptBlocks = buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: ephemeralMaxChars })
     if (systemTexts.length > 0) {
       promptBlocks.unshift({ type: "text", text: `${systemTexts.join("\n\n")}\n` })
