@@ -18,8 +18,10 @@ import {
 } from "../src/acp-client.js"
 import {
   ACP_PROVIDER_ID,
+  AGY_NOTICE_PATTERN,
   API_ERROR_ABORT_PATTERN,
   QUOTA_BANNER_PATTERN,
+  mayBecomeAgyNotice,
   quotaBannerResetMs,
   TEXT_ONLY_HANDOFF_HEADER,
   UNSAFE_INTERNAL_SIGNATURE,
@@ -4081,8 +4083,9 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
   const QUOTA_BANNER =
     "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 118h6m9s.\n"
 
-  // A string is an agent_message_chunk; `{ thought }` is an agent_thought_chunk.
-  function bannerProc(chunks: Array<string | { thought: string }>, stopReason = "end_turn", promptError?: Error) {
+  // A string is an agent_message_chunk; `{ thought }` is an agent_thought_chunk; `{ update }` is sent as is.
+  type BannerChunk = string | { thought: string } | { update: any }
+  function bannerProc(chunks: BannerChunk[], stopReason = "end_turn", promptError?: Error) {
     return (opts: any) => {
       const onUpdate = opts.onUpdate
       const state = { closed: false }
@@ -4104,6 +4107,8 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
           for (const c of chunks) {
             if (typeof c === "string") {
               onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: c } })
+            } else if ("update" in c) {
+              onUpdate?.(sid, c.update)
             } else {
               onUpdate?.(sid, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: c.thought } })
             }
@@ -4210,14 +4215,21 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
     return { bridge, parts, err, text }
   }
 
-  async function expectQuotaError(sid: string, chunks: string[], statedMs: number, keptText = "") {
+  async function expectQuotaError(
+    sid: string,
+    chunks: BannerChunk[],
+    statedMs: number,
+    keptText = "",
+    model = "gemini-4-neon",
+    pool = "gemini",
+  ) {
     const before = Date.now()
-    const { bridge, parts, err, text } = await runBannerTurn(sid, bannerProc(chunks))
+    const { bridge, parts, err, text } = await runBannerTurn(sid, bannerProc(chunks), model)
     expect(err?.name).toBe("AntigravityQuotaError")
     expect(err?.code).toBe("quota_cooldown")
     expect(err?.retryAfterMs).toBeGreaterThan(statedMs - 1000)
     expect(err?.retryAfterMs).toBeLessThanOrEqual(statedMs)
-    expect(err?.message).toContain("(gemini pool; account quota)")
+    expect(err?.message).toContain(`(${pool} pool; account quota)`)
     expect(err?.message).toMatch(MODEL_FALLBACK_LIMIT)
     const at = Date.parse(RESETS_AT_ISO.exec(err?.message)?.[1] ?? "")
     expect(at).toBeGreaterThanOrEqual(before + statedMs)
@@ -4249,7 +4261,7 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
   // notice must be the whole reply, with no reasoning or tool call, ending in end_turn.
   async function expectOrdinaryReply(
     sid: string,
-    chunks: Array<string | { thought: string }>,
+    chunks: BannerChunk[],
     stopReason = "end_turn",
     kind = "primary",
   ) {
@@ -4517,6 +4529,149 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
       expect(err?.retryAfterMs).toBeGreaterThan(2 * 3_600_000 - 5_000)
       await bridge.disposeAll()
     }
+  })
+
+  // agy 1.5.x prints this when the Claude/GPT pool inside agy is spent (live, 2026-12-18).
+  const THIRD_PARTY_BANNER =
+    "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 144h18m10s."
+  const THIRD_PARTY_RESET_MS = ((144 * 60 + 18) * 60 + 10) * 1000
+  const TOOL_CALL: BannerChunk = {
+    update: {
+      sessionUpdate: "tool_call",
+      toolCallId: "run-1",
+      name: "run_command",
+      kind: "execute",
+      status: "completed",
+      title: "List files",
+      rawInput: { CommandLine: "ls" },
+    },
+  }
+
+  test("the live Third-party banner matches the quota patterns and states its reset", () => {
+    expect(QUOTA_BANNER_PATTERN.test(THIRD_PARTY_BANNER)).toBe(true)
+    expect(QUOTA_BANNER_PATTERN.test(`\n${THIRD_PARTY_BANNER}\n`)).toBe(true)
+    expect(quotaBannerResetMs(THIRD_PARTY_BANNER)).toBe(THIRD_PARTY_RESET_MS)
+    expect(API_ERROR_ABORT_PATTERN.test("RPC failed: Third-party quota reached. Resets in 2h")).toBe(true)
+    expect(QUOTA_BANNER_PATTERN.test("⚠ Third-party quota reached is what agy prints for Claude.")).toBe(false)
+    expect(AGY_NOTICE_PATTERN.test(THIRD_PARTY_BANNER)).toBe(false)
+    expect(mayBecomeAgyNotice("Third-party quo")).toBe(true)
+    expect(mayBecomeAgyNotice("Third-party quota reached. Resets in 1h.")).toBe(true)
+  })
+
+  test("the live Third-party banner as the whole reply is the typed quota error with its stated reset", async () => {
+    await expectQuotaError("ses-3p-whole", [THIRD_PARTY_BANNER], THIRD_PARTY_RESET_MS)
+    await expectQuotaError("ses-3p-whole-nl", [`\n${THIRD_PARTY_BANNER}\n`], THIRD_PARTY_RESET_MS)
+  })
+
+  test("a Third-party banner trips the current model's pool", async () => {
+    await expectQuotaError("ses-3p-claude", [THIRD_PARTY_BANNER], THIRD_PARTY_RESET_MS, "", "claude-sonnet-4-6", "claude-gpt")
+  })
+
+  test("a Third-party banner after text, reasoning or a tool call in the same turn is still the quota error", async () => {
+    await expectQuotaError("ses-3p-after-text", ["Working on it.\n", THIRD_PARTY_BANNER], THIRD_PARTY_RESET_MS, "Working on it.\n")
+    await expectQuotaError(
+      "ses-3p-same-chunk",
+      [`Working on it.\n${THIRD_PARTY_BANNER}\n`],
+      THIRD_PARTY_RESET_MS,
+      "Working on it.\n",
+    )
+    await expectQuotaError("ses-3p-after-thought", [{ thought: "Read the file." }, THIRD_PARTY_BANNER], THIRD_PARTY_RESET_MS)
+    await expectQuotaError(
+      "ses-3p-after-tool",
+      ["Checking.\n", TOOL_CALL, `\n${THIRD_PARTY_BANNER}\n`],
+      THIRD_PARTY_RESET_MS,
+      "Checking.\n",
+    )
+  })
+
+  test("a Third-party banner split across chunks is still the quota error", async () => {
+    await expectQuotaError("ses-3p-split", ["\n⚠ Third-party quota", THIRD_PARTY_BANNER.slice("⚠ Third-party quota".length)], THIRD_PARTY_RESET_MS)
+    await expectQuotaError("ses-3p-split-unsigned", ["Third-party quo", "ta reached. Resets in 2h."], 2 * 3_600_000)
+  })
+
+  test("an ephemeral request answered only by the Third-party banner fails with the typed quota error", async () => {
+    for (const kind of ["compaction", "generate"]) {
+      const { bridge, err } = await runBannerTurn("ses-3p-ephemeral", bannerProc([THIRD_PARTY_BANNER]), "gemini-4-neon", kind)
+      expect(err?.name).toBe("AntigravityQuotaError")
+      expect(err?.code).toBe("quota_cooldown")
+      expect(err?.message).toContain("(gemini pool; account quota)")
+      expect(err?.message).toMatch(RESETS_AT_ISO)
+      expect(err?.retryAfterMs).toBeGreaterThan(THIRD_PARTY_RESET_MS - 5_000)
+      await bridge.disposeAll()
+    }
+  })
+
+  test("a JSON-RPC Third-party quota error reuses the stated reset", async () => {
+    const rpcError = new Error("API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Resets in 3h")
+    const { bridge, err } = await runBannerTurn("ses-3p-rpc", bannerProc([], "end_turn", rpcError))
+    expect(err?.name).toBe("AntigravityQuotaError")
+    expect(err?.message).toMatch(RESETS_AT_ISO)
+    expect(err?.retryAfterMs).toBeGreaterThan(3 * 3_600_000 - 5_000)
+    await bridge.disposeAll()
+  })
+
+  test("a trailing quota banner without ⚠ after other text is prose", async () => {
+    for (const kind of ["primary", "compaction", "generate"]) {
+      await expectOrdinaryReply("ses-unsigned-trailing", ["Working on it.\nIndividual quota reached. Resets in 1h."], "end_turn", kind)
+      await expectOrdinaryReply("ses-unsigned-trailing-3p", ["Summary:\n", "Third-party quota reached. Resets in 1h."], "end_turn", kind)
+    }
+  })
+
+  test("a quota banner without ⚠ after a tool call is prose, even as the whole text", async () => {
+    await expectOrdinaryReply("ses-unsigned-after-tool", [TOOL_CALL, "Individual quota reached. Resets in 1h."])
+    await expectOrdinaryReply("ses-unsigned-after-tool-text", ["Ran it.\n", TOOL_CALL, "\nIndividual quota reached. Resets in 1h."])
+  })
+
+  test("a quota banner with ⚠ after a tool call is still the quota error", async () => {
+    await expectQuotaError("ses-signed-after-tool", [TOOL_CALL, "⚠ Individual quota reached. Resets in 1h."], 3_600_000)
+  })
+
+  test("a whole reply that is one bare-⚠ line of the model's own is an ordinary answer", async () => {
+    for (const kind of ["primary", "compaction", "generate"]) {
+      for (const line of ["⚠ Goal not met: tests still fail.", "⚠ Careful: this deletes the branch."]) {
+        await expectOrdinaryReply("ses-bare-warning", [line], "end_turn", kind)
+      }
+    }
+  })
+
+  test("only lines that name an agy service condition are generic notices", () => {
+    for (const notice of [
+      "⚠ Rate limit exceeded.",
+      "⚠ rate-limited, retrying",
+      "⚠ Daily limit reached.",
+      "⚠ The model is overloaded right now.",
+      "⚠ Please sign in again.",
+      "⚠ You are not signed in.",
+      "⚠ Failed to authenticate with Google.",
+      "⚠ Something went wrong. Try again later.",
+      "⚠ Service unavailable.",
+      "⚠ Resource has been exhausted (e.g. check quota).",
+      "⚠ RESOURCE_EXHAUSTED",
+    ]) {
+      expect(AGY_NOTICE_PATTERN.test(notice)).toBe(true)
+    }
+    for (const prose of [
+      "⚠ Goal not met: tests still fail.",
+      "⚠ Careful: this deletes the branch.",
+      "⚠ The design includes a signing step.",
+      "⚠ Quotation marks are unbalanced in the config.",
+      "⚠️ Rate limit exceeded.",
+    ]) {
+      expect(AGY_NOTICE_PATTERN.test(prose)).toBe(false)
+    }
+  })
+
+  test("generate requests never take the generic-notice path", async () => {
+    await expectOrdinaryReply("ses-generate-notice", ["⚠ Rate limit exceeded. Try again in a few minutes."], "end_turn", "generate")
+    // The same notice on a compaction request still fails over.
+    const { bridge, err } = await runBannerTurn(
+      "ses-compaction-notice",
+      bannerProc(["⚠ Rate limit exceeded. Try again in a few minutes."]),
+      "gemini-4-neon",
+      "compaction",
+    )
+    expect(err?.code).toBe("circuit_open")
+    await bridge.disposeAll()
   })
 
   test("mid-turn steer yields immediately while streaming and reuses the same live ACP session", async () => {

@@ -10,7 +10,7 @@ export const ACP_PROVIDER_ID = "antigravity-acp"
 export const UNSAFE_INTERNAL_SIGNATURE = /\bsession_move\b|tools\.opencode\./i
 
 export const API_ERROR_ABORT_PATTERN =
-  /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|Individual quota reached|\(code 429\)|\(code 403\)|PERMISSION_DENIED/i
+  /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|(?:Individual|Third-party) quota reached|\(code 429\)|\(code 403\)|PERMISSION_DENIED/i
 
 /**
  * Narrower pattern for `agent_message_chunk` prose: only matches agy's own
@@ -20,25 +20,57 @@ export const API_ERROR_ABORT_PATTERN =
 export const STREAMED_API_ERROR_PATTERN = /^\s*(?:⚠\s*)?API error \(attempt \d+\):/i
 
 /**
+ * The words that open agy's quota banner. "Individual" is the Gemini pool of the account; "Third-party" is the
+ * Claude/GPT pool inside agy. Both are handled the same way.
+ */
+export const QUOTA_BANNER_WORDS = /(?:Individual|Third-party)\s+quota\s+reached/i
+
+/**
  * agy acp (seen on 1.5.32) reports an exhausted account quota only as one
  * `agent_message_chunk` banner followed by `stopReason: "end_turn"`, with no
  * JSON-RPC error and no structured field:
  * `\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 118h6m9s.\n`
- * Match only a whole reply that is that one line (the ⚠, with or without U+FE0F, is optional), never prose that
- * merely quotes it or starts a sentence with the same words ("Individual quota reached is what agy prints…").
+ * `⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 144h18m10s.`
+ * Match only one such line (the ⚠, with or without U+FE0F, is optional here), never prose that merely quotes it
+ * or starts a sentence with the same words ("Individual quota reached is what agy prints…"). Whether a line
+ * without the ⚠ counts is decided where the reply settles (see `isQuotaBannerReply`).
  */
 export const QUOTA_BANNER_PATTERN =
-  /^\s*(?:⚠\uFE0F?\s*)?Individual\s+quota\s+reached(?:\s*[.!:][^\n]*)?\s*$/i
+  /^\s*(?:⚠\uFE0F?\s*)?(?:Individual|Third-party)\s+quota\s+reached(?:\s*[.!:][^\n]*)?\s*$/i
+
+/** Whether a line opens with agy's warning sign ⚠ (with or without U+FE0F). */
+export function hasAgyWarningSign(line: string): boolean {
+  return /^\s*⚠/.test(line)
+}
 
 /**
- * A whole reply that is one agy `⚠` notice line (rate limit, sign-in, overload). agy prints its notices with
- * the bare sign U+26A0 (the quota banner and its `⚠ API error` retry banner); a model writing an emoji warning
- * usually adds U+FE0F, so `⚠️` is never read as a notice. A line that opens with the quota words is decided by
+ * Whether a settled reply ends in agy's quota banner. `tail` is the reply's last line. A banner with the ⚠
+ * counts anywhere at the end of the reply. A banner without it counts only when it is the whole reply and the
+ * turn made no tool call: a model that ends its answer with "Individual quota reached. Resets in 1h." is prose.
+ */
+export function isQuotaBannerReply(reply: {
+  readonly text: string
+  readonly tail: string | undefined
+  readonly hadToolCall: boolean
+}): boolean {
+  if (reply.tail === undefined || !QUOTA_BANNER_PATTERN.test(reply.tail)) return false
+  if (hasAgyWarningSign(reply.tail)) return true
+  return !reply.hadToolCall && reply.text.trim() === reply.tail.trim()
+}
+
+/**
+ * A whole reply that is one agy `⚠` service notice line (rate limit, sign-in, overload). agy prints its notices
+ * with the bare sign U+26A0 (the quota banner and its `⚠ API error` retry banner); a model writing an emoji
+ * warning usually adds U+FE0F, so `⚠️` is never read as a notice. The line must also name an agy service
+ * condition (quota, rate limit, limit reached, overloaded, sign in, authenticate, try again, unavailable,
+ * resource exhausted): a model's own "⚠ Goal not met: tests still fail." or "⚠ Careful: this deletes
+ * the branch." is an answer, not a notice. A line that opens with the quota words is decided by
  * QUOTA_BANNER_PATTERN alone ("⚠ Individual quota reached is what agy prints." is prose).
  */
-export const AGY_NOTICE_PATTERN = /^\s*⚠(?!\uFE0F)\s*(?!Individual\s+quota\s+reached\b)\S[^\n]*\s*$/i
+export const AGY_NOTICE_PATTERN =
+  /^\s*⚠(?!\uFE0F)\s*(?!(?:Individual|Third-party)\s+quota\s+reached\b)(?=[^\n]*\b(?:quotas?\b|rate[\s_-]?limit|limit\s+reached|overloaded|sign(?:ed)?[\s_-]?in\b|authenticat|try\s+again|unavailable|resource[\s_-]+(?:has\s+been\s+)?exhausted))\S[^\n]*\s*$/i
 
-const BANNER_WORDS = "individual quota reached"
+const BANNER_WORDS = ["individual quota reached", "third-party quota reached"]
 
 /**
  * Whether text that opens a reply may still grow into one agy notice line, so it is held back
@@ -50,7 +82,7 @@ export function mayBecomeAgyNotice(text: string): boolean {
   if (line.includes("\n")) return false
   if (line.startsWith("⚠")) return true
   const words = line.replace(/\s+/g, " ").toLowerCase()
-  return BANNER_WORDS.startsWith(words) || QUOTA_BANNER_PATTERN.test(line)
+  return BANNER_WORDS.some((banner) => banner.startsWith(words)) || QUOTA_BANNER_PATTERN.test(line)
 }
 
 /**

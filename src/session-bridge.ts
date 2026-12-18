@@ -32,8 +32,9 @@ import { logNativeTool } from "./debug-tools-log.js"
 import {
   ACP_PROVIDER_ID,
   AGY_NOTICE_PATTERN,
+  QUOTA_BANNER_WORDS,
   API_ERROR_ABORT_PATTERN,
-  QUOTA_BANNER_PATTERN,
+  isQuotaBannerReply,
   STREAMED_API_ERROR_PATTERN,
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
@@ -181,6 +182,8 @@ interface ActiveTurn {
   heldText?: string
   /** Set once agy sent reasoning or a tool call this turn: the reply is then never read as a bare notice. */
   otherOutput?: boolean
+  /** Set once agy made a tool call this turn: a quota banner without the ⚠ is then prose. */
+  hadToolCall?: boolean
   /** Set once handleInterrupt tears down this turn so late cancelled prompt settlements are ignored. */
   interrupted?: boolean
   /** Inbox message ID that originated this turn (never treated as a mid-turn steer). */
@@ -1017,12 +1020,12 @@ export class SessionBridgeManager {
 
   /**
    * Trips `bucket`'s breaker and builds the typed quota error. When the text is agy's "Individual quota
-   * reached" with a reset it can read, the error and the breaker record carry that reset: OpenCode keeps only
+   * reached" or "Third-party quota reached" banner with a reset it can read, the error and the breaker record carry that reset: OpenCode keeps only
    * the message of a plugin error, so "Resets at <ISO>" in it is what the City's session ledger and
    * exaskill.model-fallback read to cool the combo until then.
    */
   private tripQuotaError(text: string, bucket: QuotaBucket): AntigravityQuotaError {
-    const stated = /Individual\s+quota\s+reached/i.test(text) ? quotaBannerResetMs(text) : undefined
+    const stated = QUOTA_BANNER_WORDS.test(text) ? quotaBannerResetMs(text) : undefined
     const resetMs = stated === undefined ? undefined : Math.min(stated, MAX_STATED_RESET_MS)
     const rec = this.tripCircuitBreaker(text, bucket, resetMs === undefined ? undefined : Date.now() + resetMs)
     if (resetMs === undefined || rec.resetsAt === undefined) {
@@ -2861,6 +2864,7 @@ export class SessionBridgeManager {
     }
 
     turn.otherOutput = true
+    turn.hadToolCall = true
     const toolCallId = `oc_question_${++turn.partSeq}_${Math.random().toString(36).slice(2, 8)}`
     const result = await new Promise<McpCallToolResult>((resolve) => {
       turn.pendingMcpCalls.set(toolCallId, {
@@ -2934,6 +2938,7 @@ export class SessionBridgeManager {
       }
       turn.pendingMcpCalls.set(toolCallId, entry)
       turn.otherOutput = true
+      turn.hadToolCall = true
 
       const onAbort = () => {
         if (!entry.resolved) {
@@ -3324,6 +3329,7 @@ export class SessionBridgeManager {
 
     if (kind === "tool_call" || kind === "tool_call_update") {
       turn.otherOutput = true
+      turn.hadToolCall = true
       const callId = String(update.toolCallId ?? "")
       if (!callId || turn.relayedUpdateIds.has(callId)) return
 
@@ -3485,25 +3491,35 @@ export class SessionBridgeManager {
    * The error for a settled reply that must not end as a clean success, or undefined. agy ends some failures
    * as a normal `end_turn` that carries only a notice (1.5.32: "⚠ Individual quota reached. … Resets in
    * 117h10m48s."), and a turn may end with no reply at all.
-   * - A quota banner as the reply's last line, with nothing after it, is the typed quota error; the text
-   *   before it stays in the failed message.
-   * - Any other agy notice counts only when it is the whole reply and the turn had no reasoning or tool call:
-   *   a model often ends a real answer with a `⚠` line.
+   * - A quota banner ("Individual" or "Third-party") as the reply's last line, with nothing after it, is the
+   *   typed quota error; the text before it stays in the failed message. Without the ⚠ it counts only as the
+   *   whole reply of a turn with no tool call (`isQuotaBannerReply`).
+   * - Any other agy service notice counts only when it is the whole reply and the turn had no reasoning or
+   *   tool call: a model often ends a real answer with a `⚠` line. `generate` requests (the /goal judge,
+   *   /btw) never take this path, because their answer is the model's own verdict.
    * - An empty `end_turn` or refusal is a plain error: no cooldown, no failover.
    * `reply.tail` is the reply's last line while it may still be a notice (held, not streamed).
    */
   private settledReplyError(
-    reply: { readonly text: string; readonly tail: string | undefined; readonly otherOutput: boolean },
+    reply: {
+      readonly text: string
+      readonly tail: string | undefined
+      readonly otherOutput: boolean
+      readonly hadToolCall: boolean
+    },
     stopReason: string | undefined,
     bucket: QuotaBucket,
+    requestKind?: string,
   ): Error | undefined {
     if (stopReason === "refusal" && reply.text.trim() === "") {
       return new Error('Antigravity ACP refused the request (stopReason "refusal") and sent no reply.')
     }
     if (stopReason !== "end_turn") return undefined
-    if (reply.tail !== undefined && QUOTA_BANNER_PATTERN.test(reply.tail)) return this.tripQuotaError(reply.tail, bucket)
+    if (isQuotaBannerReply(reply)) return this.tripQuotaError(reply.tail!, bucket)
     if (reply.otherOutput) return undefined
-    if (AGY_NOTICE_PATTERN.test(reply.text)) return this.noticeCooldownError(reply.text, bucket)
+    if (requestKind !== "generate" && AGY_NOTICE_PATTERN.test(reply.text)) {
+      return this.noticeCooldownError(reply.text, bucket)
+    }
     if (reply.text.trim() === "") return new Error("Antigravity ACP: agy ended the turn with no reply.")
     return undefined
   }
@@ -3511,7 +3527,12 @@ export class SessionBridgeManager {
   private finalizeTurnStop(s: BridgeSession, turn: ActiveTurn): void {
     // Only a still-held line can be the notice: later text, reasoning or a tool call released it as prose.
     const replyError = this.settledReplyError(
-      { text: turn.messageText ?? "", tail: turn.heldText, otherOutput: turn.otherOutput === true },
+      {
+        text: turn.messageText ?? "",
+        tail: turn.heldText,
+        otherOutput: turn.otherOutput === true,
+        hadToolCall: turn.hadToolCall === true,
+      },
       turn.promptResult?.stopReason,
       quotaBucketForModel(s.lastModelId ?? ""),
     )
@@ -3655,6 +3676,7 @@ export class SessionBridgeManager {
     let ephemeralContextUsed: number | undefined
     let ephemeralText = ""
     let ephemeralOtherOutput = false
+    let ephemeralHadToolCall = false
     let partSeq = 0
     let acpSessionId: string | undefined
     let proc: AcpProcess | undefined
@@ -3785,7 +3807,10 @@ export class SessionBridgeManager {
                   }
                   return
                 }
-                if (kind === "tool_call" || kind === "tool_call_update") ephemeralOtherOutput = true
+                if (kind === "tool_call" || kind === "tool_call_update") {
+                  ephemeralOtherOutput = true
+                  ephemeralHadToolCall = true
+                }
                 if (kind === "agent_thought_chunk") {
                   const text = (update.content as any)?.text
                   if (typeof text !== "string" || text.length === 0) return
@@ -3858,9 +3883,11 @@ export class SessionBridgeManager {
                 text: ephemeralText,
                 tail: ephemeralText.slice(agyNoticeHoldStart(ephemeralText)) || undefined,
                 otherOutput: ephemeralOtherOutput,
+                hadToolCall: ephemeralHadToolCall,
               },
               result?.stopReason,
               quotaBucketForModel(modelID),
+              requestKind,
             )
             if (replyError) {
               safeError(replyError)
