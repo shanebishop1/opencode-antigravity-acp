@@ -425,9 +425,19 @@ function isGlobalBreakerError(message: string): boolean {
  * `session.retry` hook returning `{ retry: false }` so standalone OpenCode
  * never auto-retries against Google.
  */
+// The marker the AI SDK's APICallError.isInstance checks. OpenCode classifies only an APICallError by its HTTP
+// status and headers; any other thrown error becomes "provider.unknown", which never reaches the session retry
+// hook, so a model-fallback plugin could switch the model but never re-run the failed turn on it.
+const AI_API_CALL_ERROR_MARKER = Symbol.for("vercel.ai.error.AI_APICallError")
+
 export class AntigravityQuotaError extends Error {
   readonly statusCode = 429
   readonly isRetryable = false
+  readonly url = "acp://antigravity"
+  readonly requestBodyValues = {}
+  readonly responseHeaders: Record<string, string>
+  readonly responseBody: string
+  readonly [AI_API_CALL_ERROR_MARKER] = true
   readonly retryAfterMs: number
   readonly bucket: QuotaBucket
   readonly code: "quota_cooldown" | "circuit_open"
@@ -444,6 +454,8 @@ export class AntigravityQuotaError extends Error {
     this.name = "AntigravityQuotaError"
     this.bucket = opts.bucket
     this.retryAfterMs = opts.retryAfterMs
+    this.responseHeaders = { "retry-after": String(Math.max(1, Math.ceil(opts.retryAfterMs / 1000))) }
+    this.responseBody = JSON.stringify({ error: { code: "RESOURCE_EXHAUSTED", status: "RESOURCE_EXHAUSTED", message } })
     this.code = opts.code
   }
 }

@@ -3,6 +3,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { Effect, Stream } from "effect"
+import { APICallError } from "@ai-sdk/provider"
 import {
   AgyNotFoundError,
   FALLBACK_MODELS,
@@ -4152,6 +4153,12 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
     expect(err?.error?.message).toContain("Antigravity ACP quota limit reached (gemini pool; account quota)")
     expect(err?.error?.message).toContain("Individual quota reached")
     expect(err?.error?.message).not.toMatch(/cooldown \d+s/)
+    // OpenCode classifies only an AI SDK APICallError by status and headers; a plain Error becomes
+    // "provider.unknown", which skips the retry hook, so model fallback could never re-run the turn.
+    expect(APICallError.isInstance(err?.error)).toBe(true)
+    expect(err?.error?.isRetryable).toBe(false)
+    expect(Number(err?.error?.responseHeaders?.["retry-after"])).toBe(Math.ceil(stated / 1000))
+    expect(JSON.parse(err?.error?.responseBody).error.status).toBe("RESOURCE_EXHAUSTED")
     // OpenCode keeps only the message of a plugin error: the reset must be readable from it alone.
     const iso = /Resets at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\./.exec(err?.error?.message)?.[1]
     expect(iso).toBeDefined()
