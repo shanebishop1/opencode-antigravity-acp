@@ -5876,7 +5876,7 @@ describe("/goal generate handoff keeps the newest turns next to a large checkpoi
     expect(hist.length).toBeLessThanOrEqual(12_000)
   })
 
-  test("other checkpoint forms are not cut by the checkpoint trim", () => {
+  test("other checkpoint forms are left whole when the newer lines still get their reserve", () => {
     const summary = `[Prior conversation summary]\n${"p".repeat(6_000)} SUMMARY-TAIL`
     const blocks = buildTextOnlyHandoffPromptBlocks(
       [
@@ -6136,5 +6136,125 @@ describe("/goal generate handoff shows tool calls and results", () => {
     expect(sent).toContain("[Tool result bash]: BRIDGE-RESULT 42 pass")
     expect(sent).toContain('[Tool call bash]: {"command":"bun test"}')
     await bridge.disposeAll()
+  })
+})
+
+describe("a pinned checkpoint never pushes out the newest turn for the /goal judge", () => {
+  const MAX = 96_000
+  const historyText = (blocks: any[]) => (blocks[0]?.type === "text" ? String(blocks[0].text) : "")
+  const conversationCheckpoint = (summaryChars: number, withSummaryClose = true) =>
+    [
+      "<conversation-checkpoint>",
+      `<summary>KEY OBJECTIVE ${"s".repeat(summaryChars)}${withSummaryClose ? "</summary>" : ""}`,
+      "<recent-context>",
+      "OLDER ".repeat(200),
+      "LATEST USER MESSAGE: keep going",
+      "</recent-context>",
+      "</conversation-checkpoint>",
+    ].join("\n")
+  const newestTurn = (bodyChars: number) => `NEWEST-HEAD ${"n".repeat(bodyChars)} NEWEST-TAIL: done, tests pass, exit 0`
+  const run = (checkpoint: string, newest: string, extra: any[] = [], includeToolEvidence = false) =>
+    historyText(
+      buildTextOnlyHandoffPromptBlocks(
+        [
+          { role: "user", content: [{ type: "text", text: checkpoint }] },
+          { role: "assistant", content: [{ type: "text", text: newest }] },
+          ...extra,
+          { role: "user", content: [{ type: "text", text: "Judge the goal." }] },
+        ] as any,
+        { maxChars: MAX, includeToolEvidence },
+      ),
+    )
+  const budget = MAX - TEXT_ONLY_HANDOFF_HEADER.length
+
+  const cases: [string, string][] = [
+    ["summary alone is bigger than the budget (probe C)", conversationCheckpoint(MAX + 5_000)],
+    ["summary is the budget minus 100 (probe D)", conversationCheckpoint(budget - 100)],
+    ["checkpoint has no </summary> (probe E2)", conversationCheckpoint(MAX + 5_000, false)],
+    ["[Prior conversation summary] form (probe G2)", `[Prior conversation summary]\n${"p".repeat(MAX + 5_000)}`],
+  ]
+  for (const [name, checkpoint] of cases) {
+    test(`the newest turn survives when the ${name}`, () => {
+      const hist = run(checkpoint, newestTurn(2_000))
+      expect(hist).toContain("NEWEST-HEAD")
+      expect(hist).toContain("NEWEST-TAIL: done, tests pass, exit 0")
+      expect(hist.length).toBeLessThanOrEqual(MAX)
+    })
+  }
+
+  test("an oversized newest turn still gets about a quarter of the budget, head and tail", () => {
+    const hist = run(conversationCheckpoint(MAX + 5_000), newestTurn(60_000))
+    expect(hist).toContain("NEWEST-HEAD")
+    expect(hist).toContain("NEWEST-TAIL: done, tests pass, exit 0")
+    const newestStart = hist.indexOf("[Historical assistant]")
+    expect(hist.length - newestStart).toBeGreaterThanOrEqual(Math.floor(budget * 0.25) - 10)
+    expect(hist.length).toBeLessThanOrEqual(MAX)
+  })
+
+  test("a cut newest turn keeps its tail after a checkpoint that fits (probe B)", () => {
+    const hist = run(conversationCheckpoint(10_000), newestTurn(150_000))
+    expect(hist).toContain("KEY OBJECTIVE")
+    expect(hist).toContain("NEWEST-HEAD")
+    expect(hist).toContain("NEWEST-TAIL: done, tests pass, exit 0")
+    expect(hist).toContain("\n... [truncated]\n")
+    expect(hist.length).toBeLessThanOrEqual(MAX)
+  })
+
+  test("a single over-budget turn keeps its head and tail", () => {
+    const hist = historyText(
+      buildTextOnlyHandoffPromptBlocks(
+        [
+          { role: "assistant", content: [{ type: "text", text: newestTurn(150_000) }] },
+          { role: "user", content: [{ type: "text", text: "Judge the goal." }] },
+        ] as any,
+        { maxChars: MAX },
+      ),
+    )
+    expect(hist).toContain("[Historical assistant]: NEWEST-HEAD")
+    expect(hist).toContain("NEWEST-TAIL: done, tests pass, exit 0")
+    expect(hist.length).toBeLessThanOrEqual(MAX)
+  })
+
+  test("with tool evidence the newest text, call and result all survive a huge checkpoint", () => {
+    const extra = [
+      {
+        role: "assistant",
+        content: [{ type: "tool-call", toolCallId: "c1", toolName: "bash", input: { command: "bun test" } }],
+      },
+      {
+        role: "tool",
+        content: [
+          { type: "tool-result", toolCallId: "c1", toolName: "bash", output: { type: "text", value: "255 pass\n0 fail" } },
+        ],
+      },
+    ]
+    for (const checkpoint of cases.map(([, c]) => c)) {
+      const hist = run(checkpoint, "Running the suite now.", extra, true)
+      expect(hist.startsWith(TOOL_EVIDENCE_HANDOFF_HEADER)).toBe(true)
+      expect(hist).toContain("[Historical assistant]: Running the suite now.")
+      expect(hist).toContain('[Tool call bash]: {"command":"bun test"}')
+      expect(hist).toContain("[Tool result bash]: 255 pass\n0 fail")
+      expect(hist.length).toBeLessThanOrEqual(MAX)
+    }
+  })
+
+  test("tiny and odd budgets never exceed maxChars with any checkpoint form", () => {
+    for (const maxChars of [0, 60, 150, 400, 1_000, 5_000]) {
+      for (const [, checkpoint] of cases) {
+        const blocks = buildTextOnlyHandoffPromptBlocks(
+          [
+            { role: "user", content: [{ type: "text", text: "older" }] },
+            { role: "user", content: [{ type: "text", text: checkpoint.slice(0, 3_000) }] },
+            { role: "assistant", content: [{ type: "text", text: newestTurn(2_000) }] },
+            { role: "user", content: [{ type: "text", text: "Judge the goal." }] },
+          ] as any,
+          { maxChars },
+        )
+        const last = blocks[blocks.length - 1]
+        expect(last.type === "text" ? last.text : "").toContain("Judge the goal.")
+        const hist = blocks.length > 1 ? historyText(blocks) : ""
+        expect(hist.length).toBeLessThanOrEqual(maxChars)
+      }
+    }
   })
 })

@@ -793,6 +793,12 @@ const HANDOFF_TRUNCATION_MARKER = "\n... [truncated]"
  */
 const CHECKPOINT_BUDGET_SHARE = 0.4
 
+/**
+ * Share of the history budget always left for lines newer than the pinned
+ * checkpoint (or all of their size, if smaller), whatever the checkpoint form.
+ */
+const NEWER_LINES_BUDGET_SHARE = 0.25
+
 function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
   const chunks: string[] = []
   for (const part of msg.content) {
@@ -814,8 +820,11 @@ export const TOOL_EVIDENCE_HANDOFF_HEADER =
 const TOOL_CALL_INPUT_MAX_CHARS = 600
 /** Longest output kept in a `[Tool result]` line; the head and the tail are kept. */
 const TOOL_RESULT_OUTPUT_MAX_CHARS = 4_000
-/** Share of a cut tool result kept from the head; the tail (exit codes, pass/fail counts) gets the rest. */
-const TOOL_RESULT_HEAD_SHARE = 0.3
+/**
+ * Share of a cut turn or tool result kept from the head; the tail gets the
+ * rest, because it usually holds the outcome (done, tests pass, exit codes).
+ */
+const CUT_HEAD_SHARE = 0.3
 
 function stringifyForHistory(value: unknown): string {
   if (typeof value === "string") return value
@@ -830,7 +839,7 @@ function stringifyForHistory(value: unknown): string {
 function cutHeadAndTail(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text
   const marker = `\n... [${text.length - maxChars} chars truncated] ...\n`
-  const headChars = Math.floor(maxChars * TOOL_RESULT_HEAD_SHARE)
+  const headChars = Math.floor(maxChars * CUT_HEAD_SHARE)
   const tailChars = maxChars - headChars
   return `${text.slice(0, headChars)}${marker}${text.slice(text.length - tailChars)}`
 }
@@ -947,7 +956,15 @@ function trimOverBudgetLine(line: string, budget: number): string | undefined {
       return `${head}${HANDOFF_TRUNCATION_MARKER}\n${tail}`
     }
   }
-  return `${line.slice(0, allowed)}${HANDOFF_TRUNCATION_MARKER}`
+  if (isCompactionCheckpointLine(line)) {
+    return `${line.slice(0, allowed)}${HANDOFF_TRUNCATION_MARKER}`
+  }
+  // A cut turn keeps a short head (its label and opening) and a longer tail,
+  // where the outcome ("done", "tests pass", "exit 0") usually is.
+  const kept = allowed - 1
+  const headChars = Math.floor(kept * CUT_HEAD_SHARE)
+  const tailChars = kept - headChars
+  return `${line.slice(0, headChars)}${HANDOFF_TRUNCATION_MARKER}\n${line.slice(line.length - tailChars)}`
 }
 
 /**
@@ -1009,19 +1026,25 @@ export function buildTextOnlyHandoffPromptBlocks(
       break
     }
   }
-  // A large checkpoint must not evict the turns that came after it: trim it to
-  // the room those turns leave, but keep at least CHECKPOINT_BUDGET_SHARE.
-  // Only the <conversation-checkpoint> form keeps its summary and newest context
-  // when trimmed; other checkpoint forms are left whole, as before.
-  const pinnedLine = pinnedCheckpointIdx === -1 ? "" : lines[pinnedCheckpointIdx]
-  const trimmableCheckpoint = pinnedLine.includes("<conversation-checkpoint>") && pinnedLine.includes("</summary>")
-  if (trimmableCheckpoint && pinnedCheckpointIdx < lines.length - 1 && total > budget) {
+  // A large checkpoint must not evict the turns that came after it. Any
+  // checkpoint form is capped so the newer lines keep at least
+  // NEWER_LINES_BUDGET_SHARE of the budget (or all of their size, if smaller).
+  // The <conversation-checkpoint> form is trimmed further, to the room the
+  // newer lines leave, but not below CHECKPOINT_BUDGET_SHARE or its summary.
+  // Other forms are only cut as far as the newer lines' reserve requires.
+  if (pinnedCheckpointIdx !== -1 && pinnedCheckpointIdx < lines.length - 1 && total > budget) {
     const afterTotal = lines.slice(pinnedCheckpointIdx + 1).reduce((sum, l) => sum + l.length + 2, 0)
     const checkpoint = lines[pinnedCheckpointIdx]
-    // Never cut into <summary>: leave room for it plus a short recent-context tail.
+    const newerReserve = Math.min(afterTotal, Math.floor(budget * NEWER_LINES_BUDGET_SHARE))
+    const reserveCap = budget - newerReserve
+    let checkpointCap = reserveCap
     const summaryEnd = checkpoint.indexOf("</summary>")
-    const summaryRoom = summaryEnd + "</summary>".length + HANDOFF_TRUNCATION_MARKER.length + 2 + 128
-    const checkpointCap = Math.max(Math.floor(budget * CHECKPOINT_BUDGET_SHARE), budget - afterTotal, summaryRoom)
+    if (checkpoint.includes("<conversation-checkpoint>") && summaryEnd !== -1) {
+      // Avoid cutting into <summary>: leave room for it plus a short recent-context tail.
+      const summaryRoom = summaryEnd + "</summary>".length + HANDOFF_TRUNCATION_MARKER.length + 2 + 128
+      const preferredCap = Math.max(Math.floor(budget * CHECKPOINT_BUDGET_SHARE), budget - afterTotal, summaryRoom)
+      checkpointCap = Math.min(preferredCap, reserveCap)
+    }
     if (checkpoint.length + 2 > checkpointCap) {
       const trimmed = trimOverBudgetLine(checkpoint, checkpointCap)
       if (trimmed !== undefined) {
