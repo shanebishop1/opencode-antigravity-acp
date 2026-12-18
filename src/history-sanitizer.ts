@@ -837,29 +837,134 @@ function indentToolBody(body: string): string {
   return body.split("\n").join("\n| ")
 }
 
+const REDACTED = "[redacted]"
+
 /**
  * Light redaction of credentials in tool input and output sent to the judge.
- * Each match is replaced with "[redacted]"; for `key = value` pairs and
- * `Bearer <token>` only the value is replaced.
+ * Each match is replaced with "[redacted]"; for `key = value` pairs, URL
+ * passwords and `Bearer <token>` only the secret part is replaced.
+ *
+ * Every pattern runs in linear time on any input: a match can start only at a
+ * literal anchor (a token prefix, "Bearer", "://", a keyword) or at the start
+ * of a token run (the lookbehinds), each quantifier is a single character
+ * class that the next part of the pattern cannot also match, and the keyword
+ * prefix is bounded. Do not add nested or overlapping quantifiers here.
  */
 const SECRET_PATTERNS: readonly [RegExp, string][] = [
-  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, "[redacted]"],
-  [/\bgithub_pat_[A-Za-z0-9_]{20,}/g, "[redacted]"],
-  [/\bgh[pousr]_[A-Za-z0-9]{20,}/g, "[redacted]"],
-  [/\bsk-(?:ant-)?[A-Za-z0-9_-]{16,}/g, "[redacted]"],
-  [/\bAKIA[0-9A-Z]{16}\b/g, "[redacted]"],
-  [/\b(Bearer\s+)(?!\[redacted\])[A-Za-z0-9._~+/=-]{8,}/gi, "$1[redacted]"],
+  [/(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}/g, REDACTED],
+  [/(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{20,}/g, REDACTED],
+  [/(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}/g, REDACTED],
+  [/(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}/g, REDACTED],
+  [/(?<![A-Za-z0-9_-])xox[abprs]-[A-Za-z0-9-]{10,}/g, REDACTED],
+  [/(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])/g, REDACTED],
+  // JWT: three base64url segments, the first a JSON header ("eyJ").
+  [/(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}/g, REDACTED],
+  // At least 16 token characters, so prose such as "Bearer authentication" is kept.
+  [/(\bBearer[ \t]{1,16})[A-Za-z0-9._~+/=-]{16,}/gi, `$1${REDACTED}`],
+  // scheme://user:pass@ keeps the user.
+  [/(:\/\/[^\s:/@]{1,256}:)[^\s/@]{1,256}@/g, `$1${REDACTED}@`],
+  // key = value, key: value, "key": "value". A TypeScript annotation such as
+  // `token: string` is not a value.
   [
-    /\b([A-Za-z0-9_.-]*?(?:password|passwd|token|secret|api[_-]?key))(["']?\s*[:=]\s*["']?)(?!\[redacted\])[^\s"',;}&]+/gi,
-    "$1$2[redacted]",
+    /\b([A-Za-z0-9_]{0,63}?(?:password|passwd|token|secret|api[_-]?key|access[_-]?key)\b\\?["']?[ \t]{0,16}[:=][ \t]{0,16}\\?["']?)(?!\[redacted\]|(?:string|number|boolean|bigint|symbol|any|unknown|never|void|object|null|undefined)\b)[^\s,;)"'}\]\\]+/gi,
+    `$1${REDACTED}`,
   ],
 ]
 
-function redactSecrets(text: string): string {
-  let out = text
+const PEM_MARKER = /-----(BEGIN|END) [A-Z0-9 ]{0,40}PRIVATE KEY-----/g
+const PEM_END = /-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----/
+/** Most key body lines removed after a BEGIN line with no END line nearby. */
+const PEM_MAX_BODY_LINES = 100
+
+/** A line that looks like part of a PEM key body: base64, padding, or an encryption header. */
+function isPemBodyLine(line: string): boolean {
+  const t = line.trim()
+  return (
+    t === "" ||
+    /^[A-Za-z0-9+/=]{16,}$/.test(t) ||
+    /^[A-Za-z0-9+/]{1,15}={1,2}$/.test(t) ||
+    /^(?:Proc-Type|DEK-Info):/.test(t)
+  )
+}
+
+/**
+ * Replaces private-key blocks with "[redacted]", one line at a time. A BEGIN
+ * line with an END line within PEM_MAX_BODY_LINES lines is redacted through
+ * the END line. Without one, only the base64-looking lines that follow it are
+ * removed (at most PEM_MAX_BODY_LINES), so later output such as "exit code 0"
+ * stays. An END line whose BEGIN was cut away takes the body lines before it.
+ */
+function redactPrivateKeys(text: string): string {
+  if (!text.includes("PRIVATE KEY-----")) return text
+  const lines = text.split("\n")
+  const endLines: number[] = []
+  lines.forEach((line, i) => {
+    if (line.includes("PRIVATE KEY-----") && PEM_END.test(line)) endLines.push(i)
+  })
+  let endPtr = 0
+  const out: string[] = []
+  let mode: "none" | "toEnd" | "body" = "none"
+  let bodyLines = 0
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    if (mode === "body") {
+      if (bodyLines < PEM_MAX_BODY_LINES && isPemBodyLine(line)) {
+        bodyLines++
+        continue
+      }
+      mode = "none"
+    }
+    if (!line.includes("PRIVATE KEY-----")) {
+      if (mode === "none") out.push(line)
+      continue
+    }
+    const startedInBlock = mode === "toEnd"
+    let kept = ""
+    let cursor = 0
+    for (const m of line.matchAll(PEM_MARKER)) {
+      const at = m.index ?? 0
+      if (m[1] === "BEGIN" && mode === "none") {
+        kept += line.slice(cursor, at) + REDACTED
+        cursor = at + m[0].length
+        while (endPtr < endLines.length && endLines[endPtr] < i) endPtr++
+        const nextEnd = endLines[endPtr]
+        mode = nextEnd !== undefined && nextEnd - i <= PEM_MAX_BODY_LINES ? "toEnd" : "body"
+        bodyLines = 0
+        if (mode === "body") break
+      } else if (m[1] === "END" && mode === "toEnd") {
+        cursor = at + m[0].length
+        mode = "none"
+      } else if (m[1] === "END" && mode === "none") {
+        // The BEGIN line was cut away: drop the key body before this END line.
+        if (kept === "" && cursor === 0) {
+          let popped = 0
+          while (popped < PEM_MAX_BODY_LINES && out.length > 0 && out[out.length - 1].trim() !== "" && isPemBodyLine(out[out.length - 1])) {
+            out.pop()
+            popped++
+          }
+        }
+        kept += REDACTED
+        cursor = at + m[0].length
+      }
+    }
+    if (mode === "none") kept += line.slice(cursor)
+    if (kept !== "" || !startedInBlock) out.push(kept)
+  }
+  return out.join("\n")
+}
+
+/** Redacts credentials in tool input or output sent to the judge. Linear time on any input. */
+export function redactSecrets(text: string): string {
+  let out = redactPrivateKeys(text)
   for (const [pattern, replacement] of SECRET_PATTERNS) out = out.replace(pattern, replacement)
   return out
 }
+
+/**
+ * Context kept around each cut before redaction, so a secret that crosses the
+ * final cut point is still seen whole and redacted, not left as a fragment.
+ */
+const REDACTION_CONTEXT_CHARS = 1_024
 
 /** Longest tool-call input kept in a `[Tool call]` line. */
 const TOOL_CALL_INPUT_MAX_CHARS = 600
@@ -879,14 +984,6 @@ function stringifyForHistory(value: unknown): string {
   } catch {
     return String(value)
   }
-}
-
-function cutHeadAndTail(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text
-  const marker = `\n... [${text.length - maxChars} chars truncated] ...\n`
-  const headChars = Math.floor(maxChars * CUT_HEAD_SHARE)
-  const tailChars = maxChars - headChars
-  return `${text.slice(0, headChars)}${marker}${text.slice(text.length - tailChars)}`
 }
 
 /** Renders an AI SDK V3 tool-result output as text; attachments become short placeholders. */
@@ -927,19 +1024,54 @@ function toolResultOutputText(output: unknown): { text: string; isError: boolean
   }
 }
 
+/**
+ * Redacts the first `keepChars` of text. Only `keepChars` plus
+ * REDACTION_CONTEXT_CHARS are read, so the cost does not grow with the text.
+ * When redaction shortens that window, less is kept, so the kept part never
+ * reaches the cut edge of the window, where a secret may be cut in half.
+ */
+function redactHead(text: string, keepChars: number): string {
+  const window = text.slice(0, keepChars + REDACTION_CONTEXT_CHARS)
+  const redacted = redactSecrets(window)
+  const cut = text.length > window.length
+  return redacted.slice(0, cut ? Math.min(keepChars, Math.max(0, redacted.length - REDACTION_CONTEXT_CHARS)) : keepChars)
+}
+
+/** Like redactHead, for the last `keepChars` of text. */
+function redactTail(text: string, keepChars: number): string {
+  const windowStart = Math.max(0, text.length - keepChars - REDACTION_CONTEXT_CHARS)
+  const redacted = redactSecrets(text.slice(windowStart))
+  const minStart = windowStart > 0 ? REDACTION_CONTEXT_CHARS : 0
+  return redacted.slice(Math.max(minStart, redacted.length - keepChars))
+}
+
+/**
+ * Cuts text to about `maxChars` (a short head and a longer tail), redacting
+ * only what is kept. Redaction can make the result a few characters longer
+ * than `maxChars`; the line budget allows for it.
+ */
+function cutAndRedact(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return redactSecrets(text)
+  const headChars = Math.floor(maxChars * CUT_HEAD_SHARE)
+  const tailChars = maxChars - headChars
+  const marker = `\n... [${text.length - maxChars} chars truncated] ...\n`
+  return `${redactHead(text, headChars)}${marker}${redactTail(text, tailChars)}`
+}
+
 function toolCallLine(part: any): string {
   const name = typeof part.toolName === "string" && part.toolName ? part.toolName : "unknown"
-  let input = escapeForgedLineStarts(redactSecrets(stringifyForHistory(part.input).trim()))
-  if (input.length > TOOL_CALL_INPUT_MAX_CHARS) {
+  const raw = stringifyForHistory(part.input).trim()
+  let input = raw.length <= TOOL_CALL_INPUT_MAX_CHARS ? redactSecrets(raw) : redactHead(raw, TOOL_CALL_INPUT_MAX_CHARS)
+  if (raw.length > TOOL_CALL_INPUT_MAX_CHARS || input.length > TOOL_CALL_INPUT_MAX_CHARS) {
     input = `${input.slice(0, TOOL_CALL_INPUT_MAX_CHARS)}${HANDOFF_TRUNCATION_MARKER}`
   }
-  return `[Tool call ${name}]: ${indentToolBody(input)}`
+  return `[Tool call ${name}]: ${indentToolBody(escapeForgedLineStarts(input))}`
 }
 
 function toolResultLine(part: any): string {
   const name = typeof part.toolName === "string" && part.toolName ? part.toolName : "unknown"
   const { text, isError } = toolResultOutputText(part.output)
-  const body = cutHeadAndTail(escapeForgedLineStarts(redactSecrets(text.trim())), TOOL_RESULT_OUTPUT_MAX_CHARS)
+  const body = escapeForgedLineStarts(cutAndRedact(text.trim(), TOOL_RESULT_OUTPUT_MAX_CHARS))
   return `[Tool result ${name}${isError ? " (error)" : ""}]: ${indentToolBody(body) || "(no output)"}`
 }
 

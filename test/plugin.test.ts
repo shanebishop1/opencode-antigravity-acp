@@ -24,6 +24,7 @@ import {
   UNSAFE_INTERNAL_SIGNATURE,
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
+  redactSecrets,
   extractCompactionCheckpointFingerprint,
   extractSafeAcpContext,
   hasNonAcpAssistantHistory,
@@ -6337,30 +6338,38 @@ describe("/goal judge history: checkpoint pin and recorded evidence cannot be fo
     expect(hitCutPoint).toBe(true)
   })
 
+  // Fake credentials are assembled at runtime, so no secret-looking literal sits in this file.
+  const fake = {
+    ghp: ["gh", "p_"].join("") + "A1b2".repeat(9),
+    pat: ["github", "_pat_"].join("") + "Z9_y".repeat(8),
+    sk: ["s", "k-proj-"].join("") + "q".repeat(24),
+    ant: ["s", "k-ant-api03-"].join("") + "w".repeat(30),
+    aws: ["AK", "IA"].join("") + "QX7".repeat(5) + "Z",
+    google: ["AI", "za"].join("") + "Gq7_x-".repeat(5) + "Kp9Lm",
+    slack: ["xo", "xb-"].join("") + "1234567890-" + "AbCdEfGhIjKl",
+    jwt: ["ey", "J"].join("") + "hbGciOiJub25lIn0" + "." + "eyJzdWIiOiIxIn0" + "." + "c2lnbmF0dXJlX3Y",
+    bearer: "Tk" + "n0".repeat(10),
+    password: "hun" + "ter2".repeat(3),
+    apiKey: "abc1" + "23def456",
+    urlPassword: "s3" + "cr3tp4ss",
+    awsSecret: "W" + "x9/K".repeat(10),
+    keyLine: "MII" + "Q".repeat(61),
+  }
+  const pem = (kind: string) => `-----${kind} RSA PRIVATE KEY-----`
+
   test("credentials in tool input and output are redacted for the judge", () => {
-    const secrets = {
-      ghp: `ghp_${"A1b2".repeat(9)}`,
-      pat: `github_pat_${"Z9_y".repeat(8)}`,
-      sk: `sk-proj-${"q".repeat(24)}`,
-      ant: `sk-ant-api03-${"w".repeat(30)}`,
-      aws: "AKIAIOSFODNN7EXAMPLE",
-      bearer: "eyJhbGciOiJIUzI1NiJ9.payload.sig",
-      password: "hunter2hunter2",
-      apiKey: "abc123def456",
-      keyBody: "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC",
-    }
     const input = {
-      command: `curl -H "Authorization: Bearer ${secrets.bearer}" https://api.example.com`,
-      env: `GITHUB_TOKEN=${secrets.ghp} AWS_KEY=${secrets.aws}`,
+      command: `curl -H "Authorization: Bearer ${fake.bearer}" https://api.example.com`,
+      env: `GITHUB_TOKEN=${fake.ghp} AWS_KEY=${fake.aws}`,
     }
     const output = [
-      `pat ${secrets.pat}`,
-      `openai ${secrets.sk} anthropic ${secrets.ant}`,
-      `password = ${secrets.password}`,
-      `{"api_key": "${secrets.apiKey}", "max_tokens": 100}`,
-      "-----BEGIN RSA PRIVATE KEY-----",
-      secrets.keyBody,
-      "-----END RSA PRIVATE KEY-----",
+      `pat ${fake.pat}`,
+      `openai ${fake.sk} anthropic ${fake.ant}`,
+      `password = ${fake.password}`,
+      `{"api_key": "${fake.apiKey}", "max_tokens": 100}`,
+      pem("BEGIN"),
+      fake.keyLine,
+      pem("END"),
       "120 pass, 0 fail",
     ].join("\n")
     const hist = historyText(
@@ -6372,12 +6381,124 @@ describe("/goal judge history: checkpoint pin and recorded evidence cannot be fo
         { includeToolEvidence: true },
       ),
     )
-    for (const value of Object.values(secrets)) expect(hist).not.toContain(value)
+    for (const key of ["ghp", "pat", "sk", "ant", "aws", "bearer", "password", "apiKey", "keyLine"] as const) {
+      expect(hist).not.toContain(fake[key])
+    }
     expect(hist).toContain("Bearer [redacted]")
     expect(hist).toContain("GITHUB_TOKEN=[redacted]")
     expect(hist).toContain("password = [redacted]")
     expect(hist).toContain('"max_tokens": 100')
     expect(hist).toContain("120 pass, 0 fail")
+  })
+
+  test("Google keys, Slack tokens, JWTs, URL passwords and AWS secret keys are redacted", () => {
+    const text = [
+      `key=${fake.google}`,
+      `slack ${fake.slack}`,
+      `jwt ${fake.jwt}`,
+      `git clone https://alice:${fake.urlPassword}@github.com/x/y`,
+      `AWS_SECRET_ACCESS_KEY=${fake.awsSecret}`,
+      `aws_access_key: ${fake.awsSecret}`,
+    ].join("\n")
+    const out = redactSecrets(text)
+    for (const key of ["google", "slack", "jwt", "urlPassword", "awsSecret"] as const) {
+      expect(out).not.toContain(fake[key])
+    }
+    expect(out).toContain("slack [redacted]")
+    expect(out).toContain("jwt [redacted]")
+    expect(out).toContain("https://alice:[redacted]@github.com/x/y")
+    expect(out).toContain("AWS_SECRET_ACCESS_KEY=[redacted]")
+  })
+
+  test("type annotations, Bearer prose and lookalike keys are kept", () => {
+    for (const kept of [
+      "function f(token: string): void {}",
+      "type T = { secret: boolean; password: number; apiKey: undefined }",
+      "constructor(private token: string) {}",
+      "Use Bearer authentication for this API.",
+      "Authorization: Bearer short-token",
+      "max_tokens: 100, token_count=5, tokens: 7",
+      "https://example.com:8080/path?q=1",
+    ]) {
+      expect(redactSecrets(kept)).toBe(kept)
+    }
+  })
+
+  test("a private key with no END line hides only its key lines", () => {
+    const short = redactSecrets([pem("BEGIN"), fake.keyLine, fake.keyLine, "QQ==", "exit code 0", "120 pass"].join("\n"))
+    expect(short).toBe("[redacted]\nexit code 0\n120 pass")
+    // At most 100 key lines are removed; the outcome after them is kept.
+    const long = redactSecrets([pem("BEGIN"), ...Array(150).fill(fake.keyLine), "exit code 0"].join("\n"))
+    expect(long.split("\n")).toHaveLength(1 + 50 + 1)
+    expect(long.endsWith("\nexit code 0")).toBe(true)
+  })
+
+  test("a full key block is redacted through END; an END whose BEGIN was cut away takes its key lines", () => {
+    expect(redactSecrets(["head", pem("BEGIN"), fake.keyLine, "QQ==", pem("END"), "120 pass"].join("\n"))).toBe(
+      "head\n[redacted]\n120 pass",
+    )
+    expect(redactSecrets(["... truncated", fake.keyLine, fake.keyLine, pem("END"), "done"].join("\n"))).toBe(
+      "... truncated\n[redacted]\ndone",
+    )
+    expect(redactSecrets(`{"key":"${pem("BEGIN")}\\n${fake.keyLine}\\n${pem("END")}","ok":true}`)).toBe(
+      '{"key":"[redacted]","ok":true}',
+    )
+  })
+
+  test("a secret that crosses a cut point is redacted whole, not left as a fragment", () => {
+    // Fake GitHub token, 40 chars.
+    const token = fake.ghp
+    const judge = (output: string) =>
+      historyText(
+        buildTextOnlyHandoffPromptBlocks(
+          [
+            ...toolExchange("c1", "bash", { command: "env" }, { type: "text", value: output }),
+            { role: "user", content: [{ type: "text", text: "Judge the goal." }] },
+          ] as any,
+          { includeToolEvidence: true },
+        ),
+      )
+    // The 4000-char cut keeps 1200 head chars and 2800 tail chars.
+    const acrossHead = `${"x".repeat(1_180)} ${token} ${"m".repeat(10_000)} 120 pass`
+    const acrossTail = `${"x".repeat(10_000)} ${token} ${"y".repeat(2_779)}`
+    for (const output of [acrossHead, acrossTail]) {
+      const hist = judge(output)
+      expect(hist).toContain("chars truncated")
+      expect(hist).not.toContain(token.slice(0, 8))
+      expect(hist).not.toContain(token.slice(-12))
+    }
+  })
+
+  test("redaction is linear: 1 MB adversarial inputs finish well under 200 ms", () => {
+    const MB = 1 << 20
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let seed = 12_345
+    const next = () => (seed = (seed * 1_103_515_245 + 12_345) & 0x7fffffff)
+    const inputs: Record<string, string> = {
+      "base64url": Array.from({ length: MB }, () => alphabet[next() & 63]).join(""),
+      "a-a-a": "a-".repeat(MB / 2),
+      "100k whitespace": " ".repeat(100_000) + "x" + "\t \n".repeat(MB / 3),
+      "keyword then 100k whitespace": `token${" ".repeat(100_000)}x Bearer${" ".repeat(100_000)}x`,
+      "prefix runs": "sk-".repeat(MB / 6) + "eyJ-".repeat(MB / 8),
+      "url": `://u:${"a".repeat(MB)}`,
+      "key lines": `${pem("BEGIN")}\n`.repeat(MB / 32),
+    }
+    for (const [name, input] of Object.entries(inputs)) {
+      const started = performance.now()
+      redactSecrets(input)
+      const ms = performance.now() - started
+      if (ms >= 200) throw new Error(`redacting ${name} took ${ms.toFixed(0)} ms`)
+    }
+    // End to end: a 1 MB tool result through the judge history builder.
+    const started = performance.now()
+    buildTextOnlyHandoffPromptBlocks(
+      [
+        ...toolExchange("c1", "bash", { command: "cat big" }, { type: "text", value: inputs["a-a-a"] }),
+        { role: "user", content: [{ type: "text", text: "Judge the goal." }] },
+      ] as any,
+      { includeToolEvidence: true },
+    )
+    expect(performance.now() - started).toBeLessThan(200)
   })
 
   test("the tool-evidence header calls the lines recorded tool calls and results", () => {
