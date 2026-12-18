@@ -888,18 +888,33 @@ function isPemBodyLine(line: string): boolean {
 }
 
 /**
- * Replaces private-key blocks with "[redacted]", one line at a time. A BEGIN
- * line with an END line within PEM_MAX_BODY_LINES lines is redacted through
- * the END line. Without one, only the base64-looking lines that follow it are
- * removed (at most PEM_MAX_BODY_LINES), so later output such as "exit code 0"
- * stays. An END line whose BEGIN was cut away takes the body lines before it.
+ * Replaces private-key blocks with "[redacted]", one line at a time.
+ * - A BEGIN marker is redacted through the next END marker only when that END
+ *   is on the same line, or within PEM_MAX_BODY_LINES lines and every line
+ *   between them, and the text before END on its line, looks like key body.
+ *   A log that merely names both markers keeps the lines between them.
+ * - Otherwise BEGIN is a lone marker: the rest of its line and the key-body
+ *   lines after it are removed (at most PEM_MAX_BODY_LINES), so later output
+ *   such as "exit code 0" stays.
+ * - An END marker whose BEGIN was cut away takes the key-body lines before it;
+ *   other text before it on its line is kept.
  */
 function redactPrivateKeys(text: string): string {
   if (!text.includes("PRIVATE KEY-----")) return text
   const lines = text.split("\n")
   const endLines: number[] = []
+  // Whether the text before the first END marker on an END line looks like key body.
+  const endPrefixIsBody = new Map<number, boolean>()
+  // nonBodyBefore[k]: how many of lines[0..k-1] do not look like key body.
+  const nonBodyBefore = new Array<number>(lines.length + 1)
+  nonBodyBefore[0] = 0
   lines.forEach((line, i) => {
-    if (line.includes("PRIVATE KEY-----") && PEM_END.test(line)) endLines.push(i)
+    const end = line.includes("PRIVATE KEY-----") ? PEM_END.exec(line) : null
+    if (end) {
+      endLines.push(i)
+      endPrefixIsBody.set(i, isPemBodyLine(line.slice(0, end.index)))
+    }
+    nonBodyBefore[i + 1] = nonBodyBefore[i] + (isPemBodyLine(line) ? 0 : 1)
   })
   let endPtr = 0
   const out: string[] = []
@@ -921,14 +936,27 @@ function redactPrivateKeys(text: string): string {
     const startedInBlock = mode === "toEnd"
     let kept = ""
     let cursor = 0
-    for (const m of line.matchAll(PEM_MARKER)) {
+    const markers = [...line.matchAll(PEM_MARKER)]
+    let lastEndAt = -1
+    for (const m of markers) if (m[1] === "END") lastEndAt = m.index ?? 0
+    for (const m of markers) {
       const at = m.index ?? 0
       if (m[1] === "BEGIN" && mode === "none") {
         kept += line.slice(cursor, at) + REDACTED
         cursor = at + m[0].length
-        while (endPtr < endLines.length && endLines[endPtr] < i) endPtr++
+        if (lastEndAt > at) {
+          // An END later on this line closes the block.
+          mode = "toEnd"
+          continue
+        }
+        while (endPtr < endLines.length && endLines[endPtr] <= i) endPtr++
         const nextEnd = endLines[endPtr]
-        mode = nextEnd !== undefined && nextEnd - i <= PEM_MAX_BODY_LINES ? "toEnd" : "body"
+        const spanIsKeyBody =
+          nextEnd !== undefined &&
+          nextEnd - i <= PEM_MAX_BODY_LINES &&
+          nonBodyBefore[nextEnd] - nonBodyBefore[i + 1] === 0 &&
+          endPrefixIsBody.get(nextEnd) === true
+        mode = spanIsKeyBody ? "toEnd" : "body"
         bodyLines = 0
         if (mode === "body") break
       } else if (m[1] === "END" && mode === "toEnd") {
@@ -943,7 +971,8 @@ function redactPrivateKeys(text: string): string {
             popped++
           }
         }
-        kept += REDACTED
+        const before = line.slice(cursor, at)
+        kept += (isPemBodyLine(before) ? "" : before) + REDACTED
         cursor = at + m[0].length
       }
     }
@@ -1024,17 +1053,49 @@ function toolResultOutputText(output: unknown): { text: string; isError: boolean
   }
 }
 
+/** Characters that can belong to a token (base64, base64url, JWT, hex, key=value). */
+const TOKEN_CHAR = /[A-Za-z0-9_\-.+/=]/
+
+function isTokenChar(c: string | undefined): boolean {
+  return c !== undefined && TOKEN_CHAR.test(c)
+}
+
+/**
+ * Where a kept head that would end at `end` must end so it does not split a
+ * run of token characters: a token longer than the redaction context is never
+ * recognised whole near a cut, so its partial run is dropped. The scan stays
+ * inside the kept head, so it is bounded by its length.
+ */
+function headEndOutsideTokenRun(text: string, end: number): number {
+  if (end <= 0 || end >= text.length) return end
+  if (!isTokenChar(text[end - 1]) || !isTokenChar(text[end])) return end
+  let start = end
+  while (start > 0 && isTokenChar(text[start - 1])) start--
+  return start
+}
+
+/** Like headEndOutsideTokenRun, for where a kept tail starts. */
+function tailStartOutsideTokenRun(text: string, start: number): number {
+  if (start <= 0 || start >= text.length) return start
+  if (!isTokenChar(text[start - 1]) || !isTokenChar(text[start])) return start
+  let end = start
+  while (end < text.length && isTokenChar(text[end])) end++
+  return end
+}
+
 /**
  * Redacts the first `keepChars` of text. Only `keepChars` plus
  * REDACTION_CONTEXT_CHARS are read, so the cost does not grow with the text.
  * When redaction shortens that window, less is kept, so the kept part never
- * reaches the cut edge of the window, where a secret may be cut in half.
+ * reaches the cut edge of the window, where a secret may be cut in half, and
+ * the kept part never ends inside a run of token characters.
  */
 function redactHead(text: string, keepChars: number): string {
   const window = text.slice(0, keepChars + REDACTION_CONTEXT_CHARS)
   const redacted = redactSecrets(window)
   const cut = text.length > window.length
-  return redacted.slice(0, cut ? Math.min(keepChars, Math.max(0, redacted.length - REDACTION_CONTEXT_CHARS)) : keepChars)
+  const end = cut ? Math.min(keepChars, Math.max(0, redacted.length - REDACTION_CONTEXT_CHARS)) : keepChars
+  return redacted.slice(0, headEndOutsideTokenRun(redacted, end))
 }
 
 /** Like redactHead, for the last `keepChars` of text. */
@@ -1042,7 +1103,8 @@ function redactTail(text: string, keepChars: number): string {
   const windowStart = Math.max(0, text.length - keepChars - REDACTION_CONTEXT_CHARS)
   const redacted = redactSecrets(text.slice(windowStart))
   const minStart = windowStart > 0 ? REDACTION_CONTEXT_CHARS : 0
-  return redacted.slice(Math.max(minStart, redacted.length - keepChars))
+  const start = Math.max(minStart, redacted.length - keepChars)
+  return redacted.slice(tailStartOutsideTokenRun(redacted, start))
 }
 
 /**

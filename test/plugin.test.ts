@@ -6469,6 +6469,64 @@ describe("/goal judge history: checkpoint pin and recorded evidence cannot be fo
     }
   })
 
+  test("a log that names both key markers keeps every line between them", () => {
+    const results = Array.from({ length: 30 }, (_, k) => (k === 17 ? "✗ FAILING-CASE-17" : `✓ case-${k} passed`))
+    const log = [`✓ redacts ${pem("BEGIN")} blocks`, ...results, `✓ handles ${pem("END")} lines`, "29 pass, 1 fail"].join("\n")
+    const out = redactSecrets(log)
+    for (const line of results) expect(out).toContain(line)
+    expect(out).toContain("✓ redacts [redacted]")
+    expect(out).toContain("✓ handles [redacted] lines")
+    expect(out).toContain("29 pass, 1 fail")
+    // Adjacent titles: no lines between the markers, but the END line is not key body.
+    expect(redactSecrets([`✓ a ${pem("BEGIN")}`, `✓ b ${pem("END")} ok`, "exit code 0"].join("\n"))).toBe(
+      "✓ a [redacted]\n✓ b [redacted] ok\nexit code 0",
+    )
+  })
+
+  test("a key span with a non-key line inside is not removed whole", () => {
+    const out = redactSecrets([pem("BEGIN"), fake.keyLine, "✗ FAILING-CASE-17", fake.keyLine, pem("END"), "done"].join("\n"))
+    expect(out).toBe("[redacted]\n✗ FAILING-CASE-17\n[redacted]\ndone")
+  })
+
+  test("an END then a BEGIN on one line does not swallow the lines after it", () => {
+    expect(redactSecrets([`${pem("END")} ${pem("BEGIN")}`, "exit code 0", "120 pass"].join("\n"))).toBe(
+      "[redacted] [redacted]\nexit code 0\n120 pass",
+    )
+  })
+
+  test("a token longer than the redaction context never leaves a fragment at a cut", () => {
+    // Fake JWT, about 2.5 KB: longer than the 1024-char context kept around each cut.
+    const jwt = [["ey", "J"].join("") + "hbGciOiJub25lIn0", "P".repeat(1_900), "S".repeat(600)].join(".")
+    const judge = (input: unknown, output: string) =>
+      historyText(
+        buildTextOnlyHandoffPromptBlocks(
+          [
+            ...toolExchange("c1", "bash", input, { type: "text", value: output }),
+            { role: "user", content: [{ type: "text", text: "Judge the goal." }] },
+          ] as any,
+          { includeToolEvidence: true },
+        ),
+      )
+    const noFragment = (hist: string) => {
+      expect(hist).not.toContain(jwt.slice(0, 3))
+      expect(hist).not.toContain("PPPPPPPP")
+      expect(hist).not.toContain("SSSSSSSS")
+    }
+    // Crosses the start of the tail window and the start of the kept tail.
+    const acrossTail = judge({ command: "env" }, `${"x".repeat(10_000)} ${jwt} ${"y".repeat(2_000)} 120 pass`)
+    noFragment(acrossTail)
+    expect(acrossTail).toContain(" 120 pass")
+    // Starts in the kept head and crosses the end of the head window.
+    const acrossHead = judge({ command: "env" }, `${"a ".repeat(500)}${jwt} ${"m".repeat(10_000)} 120 pass`)
+    noFragment(acrossHead)
+    expect(acrossHead).toContain("a a a")
+    expect(acrossHead).toContain(" 120 pass")
+    // Crosses the 600-char cut of a tool-call input.
+    const acrossInput = judge({ data: jwt }, "ok")
+    noFragment(acrossInput)
+    expect(acrossInput).toContain('[Tool call bash]: {"data":"')
+  })
+
   test("redaction is linear: 1 MB adversarial inputs finish well under 200 ms", () => {
     const MB = 1 << 20
     const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
