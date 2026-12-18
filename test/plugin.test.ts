@@ -5430,6 +5430,64 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
       ),
     )
   })
+
+  test("plugin retry hook keeps a fallback's retry once the session left Antigravity, and vetoes otherwise", async () => {
+    // OpenCode runs every retry hook on one decision and the last writer wins. A fallback plugin that loads
+    // first switches the session to another provider and sets retry: true; this hook must not cancel that.
+    const retryHooks: Array<(input: any) => any> = []
+    let selected: any = { providerID: "claude-agent", id: "opus" }
+    let failGet = false
+    const ctx = {
+      ...makeMockCtx(),
+      provider: { transform: () => Effect.void, reload: () => Effect.void },
+      aisdk: { hook: () => Effect.void },
+      rpc: { register: () => Effect.void },
+      event: { subscribe: () => Stream.empty },
+    } as any
+    ctx.session = {
+      ...(ctx.session ?? {}),
+      get: () => (failGet ? Effect.fail(new Error("not found")) : Effect.succeed({ model: selected })),
+      update: () => Effect.void,
+      hook: (name: string, cb: any, filter?: any) => {
+        if (name === "retry" && filter?.providerID === "antigravity-acp") retryHooks.push(cb)
+        return Effect.void
+      },
+    }
+    const quota = () => ({
+      sessionID: "ses-fallback",
+      model: { providerID: "antigravity-acp", id: "gemini-4-neon" },
+      error: { type: "provider.rate-limit", message: "Antigravity ACP quota limit reached (gemini pool; account quota)" },
+      decision: { retry: true, delay: 0 } as any,
+    })
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* plugin.effect(ctx)
+          expect(retryHooks.length).toBe(1)
+
+          const moved = quota()
+          yield* retryHooks[0](moved)
+          expect(moved.decision).toEqual({ retry: true, delay: 0 })
+
+          selected = { providerID: "antigravity-acp", id: "gemini-4-neon" }
+          const stillHere = quota()
+          yield* retryHooks[0](stillHere)
+          expect(stillHere.decision).toEqual({ retry: false })
+
+          failGet = true
+          const unknown = quota()
+          yield* retryHooks[0](unknown)
+          expect(unknown.decision).toEqual({ retry: false })
+
+          failGet = false
+          selected = { providerID: "claude-agent", id: "opus" }
+          const declined = { ...quota(), decision: { retry: false } }
+          yield* retryHooks[0](declined)
+          expect(declined.decision).toEqual({ retry: false })
+        }),
+      ),
+    )
+  })
 })
 
 describe("post-compaction ACP session reset (breaks compaction loop)", () => {
