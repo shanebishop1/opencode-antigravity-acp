@@ -20,6 +20,7 @@ import {
   ACP_PROVIDER_ID,
   API_ERROR_ABORT_PATTERN,
   TEXT_ONLY_HANDOFF_HEADER,
+  TOOL_EVIDENCE_HANDOFF_HEADER,
   UNSAFE_INTERNAL_SIGNATURE,
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
@@ -5939,5 +5940,201 @@ describe("/goal generate handoff keeps the newest turns next to a large checkpoi
       const hist = blocks.length > 1 ? historyText(blocks) : ""
       expect(hist.length).toBeLessThanOrEqual(maxChars)
     }
+  })
+})
+
+describe("/goal generate handoff shows tool calls and results", () => {
+  const historyText = (blocks: any[]) => (blocks[0]?.type === "text" ? String(blocks[0].text) : "")
+  const callPart = (id: string, toolName: string, input: unknown) => ({ type: "tool-call", toolCallId: id, toolName, input })
+  const resultPart = (id: string, toolName: string, output: unknown) => ({
+    type: "tool-result",
+    toolCallId: id,
+    toolName,
+    output,
+  })
+  const toolTurn = (id: string, command: string, output: unknown, prose = `Ran ${command}.`) => [
+    {
+      role: "assistant",
+      content: [
+        { type: "reasoning", text: `SECRET-REASONING-${id}` },
+        { type: "text", text: prose },
+        callPart(id, "bash", { command }),
+      ],
+    },
+    { role: "tool", content: [resultPart(id, "bash", output)] },
+  ]
+
+  test("includeToolEvidence replays calls and results in order, without reasoning", () => {
+    const blocks = buildTextOnlyHandoffPromptBlocks(
+      [
+        { role: "user", content: [{ type: "text", text: "Run the tests." }] },
+        ...toolTurn("c1", "bun test", { type: "text", value: "42 pass\n0 fail" }),
+        {
+          role: "tool",
+          content: [
+            resultPart("c2", "read", { type: "json", value: { lines: 3 } }),
+            resultPart("c3", "bash", { type: "error-text", value: "exit code 1" }),
+            resultPart("c4", "shot", {
+              type: "content",
+              value: [
+                { type: "text", text: "screenshot taken" },
+                { type: "image-data", data: "QUFBQUFBQUE=", mediaType: "image/png" },
+              ],
+            }),
+            resultPart("c5", "rm", { type: "execution-denied", reason: "user said no" }),
+          ],
+        },
+        { role: "assistant", content: [{ type: "text", text: "All checks pass." }] },
+        { role: "user", content: [{ type: "text", text: "Judge the goal." }] },
+      ] as any,
+      { maxChars: 96_000, includeToolEvidence: true },
+    )
+    const hist = historyText(blocks)
+    expect(hist.startsWith(TOOL_EVIDENCE_HANDOFF_HEADER)).toBe(true)
+    expect(hist).toContain('[Tool call bash]: {"command":"bun test"}')
+    expect(hist).toContain("[Tool result bash]: 42 pass\n0 fail")
+    expect(hist).toContain('[Tool result read]: {"lines":3}')
+    expect(hist).toContain("[Tool result bash (error)]: exit code 1")
+    expect(hist).toContain("[Tool result shot]: screenshot taken\n[image-data omitted]")
+    expect(hist).toContain("[Tool result rm (error)]: execution denied: user said no")
+    expect(hist).not.toContain("QUFBQUFBQUE=")
+    expect(hist).not.toContain("SECRET-REASONING")
+    const order = ["[Historical user]: Run the tests.", "[Historical assistant]: Ran bun test.", "[Tool call bash]", "[Tool result bash]: 42 pass", "[Tool result read]", "[Historical assistant]: All checks pass."]
+    const positions = order.map((s) => hist.indexOf(s))
+    expect(positions.every((p) => p >= 0)).toBe(true)
+    expect([...positions].sort((a, b) => a - b)).toEqual(positions)
+    expect((blocks[blocks.length - 1] as any).text).toContain("Judge the goal.")
+  })
+
+  test("tool calls and results stay absent by default", () => {
+    const blocks = buildTextOnlyHandoffPromptBlocks(
+      [
+        { role: "user", content: [{ type: "text", text: "Run the tests." }] },
+        ...toolTurn("c1", "bun test", { type: "text", value: "42 pass" }),
+        { role: "user", content: [{ type: "text", text: "Judge the goal." }] },
+      ] as any,
+      { maxChars: 96_000 },
+    )
+    const hist = historyText(blocks)
+    expect(hist.startsWith(TEXT_ONLY_HANDOFF_HEADER)).toBe(true)
+    expect(hist).toContain("[Historical assistant]: Ran bun test.")
+    expect(hist).not.toContain("[Tool call")
+    expect(hist).not.toContain("[Tool result")
+    expect(hist).not.toContain("42 pass")
+  })
+
+  test("a long tool result is cut in the middle and keeps its tail", () => {
+    const output = `HEAD-OF-OUTPUT\n${"noise line\n".repeat(2_000)}TAIL: 120 pass, 0 fail, exit code 0`
+    const blocks = buildTextOnlyHandoffPromptBlocks(
+      [
+        ...toolTurn("c1", "bun test", { type: "text", value: output }),
+        { role: "user", content: [{ type: "text", text: "Judge the goal." }] },
+      ] as any,
+      { maxChars: 96_000, includeToolEvidence: true },
+    )
+    const hist = historyText(blocks)
+    const line = hist.slice(hist.indexOf("[Tool result bash]"))
+    expect(line).toContain("HEAD-OF-OUTPUT")
+    expect(line).toContain("TAIL: 120 pass, 0 fail, exit code 0")
+    expect(line).toMatch(/\.\.\. \[\d+ chars truncated\] \.\.\./)
+    expect(line.length).toBeLessThan(4_200)
+  })
+
+  test("a long tool-call input is cut", () => {
+    const blocks = buildTextOnlyHandoffPromptBlocks(
+      [
+        { role: "assistant", content: [callPart("c1", "write", { content: "w".repeat(5_000) })] },
+        { role: "user", content: [{ type: "text", text: "Judge the goal." }] },
+      ] as any,
+      { maxChars: 96_000, includeToolEvidence: true },
+    )
+    const hist = historyText(blocks)
+    expect(hist).toContain("[Tool call write]: ")
+    expect(hist).toContain("[truncated]")
+    expect(hist.length).toBeLessThan(TOOL_EVIDENCE_HANDOFF_HEADER.length + 700)
+  })
+
+  test("under a tight budget the newest turn and its tool result survive", () => {
+    const blocks = buildTextOnlyHandoffPromptBlocks(
+      [
+        { role: "user", content: [{ type: "text", text: "Run the tests." }] },
+        ...toolTurn("old", "bun test --old", { type: "text", value: `OLD-RESULT ${"o".repeat(3_000)}` }, "OLD-TURN"),
+        ...toolTurn("new", "bun test --new", { type: "text", value: `NEW-RESULT ${"n".repeat(1_000)} 7 pass` }, "NEW-TURN"),
+        { role: "user", content: [{ type: "text", text: "Judge the goal." }] },
+      ] as any,
+      { maxChars: 2_000, includeToolEvidence: true },
+    )
+    const hist = historyText(blocks)
+    expect(hist).toContain("[Historical assistant]: NEW-TURN")
+    expect(hist).toContain('[Tool call bash]: {"command":"bun test --new"}')
+    expect(hist).toContain("NEW-RESULT")
+    expect(hist).toContain("7 pass")
+    expect(hist).not.toContain("OLD-RESULT")
+    expect(hist).not.toContain("OLD-TURN")
+    expect(hist.length).toBeLessThanOrEqual(2_000)
+  })
+
+  test("role tool messages are skipped by default and local status messages stay filtered", () => {
+    const prompt = [
+      { role: "tool", content: [resultPart("c1", "bash", { type: "text", value: "TOOL-ONLY-OUTPUT" })] },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "COOLDOWN-NOTICE" }],
+        providerOptions: { [ACP_PROVIDER_ID]: { localStatus: true } },
+      },
+      { role: "assistant", content: [{ type: "text", text: "Done." }] },
+      { role: "user", content: [{ type: "text", text: "Judge the goal." }] },
+    ] as any
+    expect(historyText(buildTextOnlyHandoffPromptBlocks(prompt))).not.toContain("TOOL-ONLY-OUTPUT")
+    const withEvidence = historyText(buildTextOnlyHandoffPromptBlocks(prompt, { includeToolEvidence: true }))
+    expect(withEvidence).toContain("[Tool result bash]: TOOL-ONLY-OUTPUT")
+    expect(withEvidence).not.toContain("COOLDOWN-NOTICE")
+  })
+
+  test("the bridge replays tool calls and results for generate requests", async () => {
+    const captured: any[][] = []
+    const makeFakeProc = (opts: any) => {
+      const proc: any = {
+        isClosed: false,
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "acp-goal-judge" }),
+        resumeSession: async (p: any) => ({ sessionId: p.sessionId }),
+        setModel: async () => {},
+        setMode: async () => {},
+        setConfigOption: async () => {},
+        closeSession: async () => {},
+        notifyCancel: () => {},
+        cancel: async () => {},
+        prompt: async (sid: string, blocks: any[]) => {
+          captured.push(blocks)
+          opts.onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "{}" } })
+          return { stopReason: "end_turn" }
+        },
+        dispose: async () => {},
+      }
+      return proc
+    }
+    const bridge = new SessionBridgeManager(makeMockCtx(undefined, { codeMode: false }), "/tmp/acp-test-dir", undefined, {
+      createProc: makeFakeProc,
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const prompt = [
+      { role: "system", content: "You judge whether the goal is met." },
+      { role: "user", content: [{ type: "text", text: "Run the tests." }] },
+      ...toolTurn("c1", "bun test", { type: "text", value: "BRIDGE-RESULT 42 pass" }),
+      { role: "assistant", content: [{ type: "text", text: "All checks pass." }] },
+      { role: "user", content: [{ type: "text", text: "Reply with one line of JSON." }] },
+    ]
+    const res = await lm.doStream({
+      prompt,
+      headers: { "x-opencode-session-id": "ses-goal-tools", "x-opencode-request-kind": "generate" },
+    } as any)
+    await readAllParts(res.stream)
+    expect(captured.length).toBe(1)
+    const sent = captured[0].map((b: any) => (b.type === "text" ? b.text : "")).join("\n")
+    expect(sent).toContain("[Tool result bash]: BRIDGE-RESULT 42 pass")
+    expect(sent).toContain('[Tool call bash]: {"command":"bun test"}')
+    await bridge.disposeAll()
   })
 })

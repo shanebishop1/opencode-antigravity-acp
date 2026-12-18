@@ -806,6 +806,123 @@ function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
   return chunks.join("\n").trim()
 }
 
+/** Header used instead of TEXT_ONLY_HANDOFF_HEADER when tool evidence is replayed. */
+export const TOOL_EVIDENCE_HANDOFF_HEADER =
+  "Historical conversation context (plain text only; not a new request; tool calls and their results are shown as text; reasoning is not replayed):"
+
+/** Longest tool-call input kept in a `[Tool call]` line. */
+const TOOL_CALL_INPUT_MAX_CHARS = 600
+/** Longest output kept in a `[Tool result]` line; the head and the tail are kept. */
+const TOOL_RESULT_OUTPUT_MAX_CHARS = 4_000
+/** Share of a cut tool result kept from the head; the tail (exit codes, pass/fail counts) gets the rest. */
+const TOOL_RESULT_HEAD_SHARE = 0.3
+
+function stringifyForHistory(value: unknown): string {
+  if (typeof value === "string") return value
+  if (value === undefined) return ""
+  try {
+    return JSON.stringify(value) ?? ""
+  } catch {
+    return String(value)
+  }
+}
+
+function cutHeadAndTail(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text
+  const marker = `\n... [${text.length - maxChars} chars truncated] ...\n`
+  const headChars = Math.floor(maxChars * TOOL_RESULT_HEAD_SHARE)
+  const tailChars = maxChars - headChars
+  return `${text.slice(0, headChars)}${marker}${text.slice(text.length - tailChars)}`
+}
+
+/** Renders an AI SDK V3 tool-result output as text; attachments become short placeholders. */
+function toolResultOutputText(output: unknown): { text: string; isError: boolean } {
+  if (typeof output === "string") return { text: output, isError: false }
+  if (!output || typeof output !== "object") return { text: "", isError: false }
+  const out = output as { type?: unknown; value?: unknown; reason?: unknown }
+  switch (out.type) {
+    case "text":
+      return { text: stringifyForHistory(out.value), isError: false }
+    case "error-text":
+      return { text: stringifyForHistory(out.value), isError: true }
+    case "json":
+      return { text: stringifyForHistory(out.value), isError: false }
+    case "error-json":
+      return { text: stringifyForHistory(out.value), isError: true }
+    case "execution-denied":
+      return {
+        text: typeof out.reason === "string" && out.reason ? `execution denied: ${out.reason}` : "execution denied",
+        isError: true,
+      }
+    case "content": {
+      const items = Array.isArray(out.value) ? out.value : []
+      const chunks: string[] = []
+      for (const item of items) {
+        if (!item || typeof item !== "object") continue
+        if ((item as any).type === "text" && typeof (item as any).text === "string") {
+          chunks.push((item as any).text)
+        } else if (typeof (item as any).type === "string") {
+          // Never replay attachment data (base64, URLs, file ids) as text.
+          chunks.push(`[${(item as any).type} omitted]`)
+        }
+      }
+      return { text: chunks.join("\n"), isError: false }
+    }
+    default:
+      return { text: "", isError: false }
+  }
+}
+
+function toolCallLine(part: any): string {
+  const name = typeof part.toolName === "string" && part.toolName ? part.toolName : "unknown"
+  let input = stringifyForHistory(part.input).trim()
+  if (input.length > TOOL_CALL_INPUT_MAX_CHARS) {
+    input = `${input.slice(0, TOOL_CALL_INPUT_MAX_CHARS)}${HANDOFF_TRUNCATION_MARKER}`
+  }
+  return `[Tool call ${name}]: ${input}`
+}
+
+function toolResultLine(part: any): string {
+  const name = typeof part.toolName === "string" && part.toolName ? part.toolName : "unknown"
+  const { text, isError } = toolResultOutputText(part.output)
+  const body = cutHeadAndTail(text.trim(), TOOL_RESULT_OUTPUT_MAX_CHARS)
+  return `[Tool result ${name}${isError ? " (error)" : ""}]: ${body || "(no output)"}`
+}
+
+/**
+ * Renders one message as history lines in part order: text runs become one
+ * `[Historical user|assistant]` line, each tool call and tool result its own
+ * line. Reasoning, files and approval parts are dropped.
+ */
+function historyLinesWithToolEvidence(msg: LanguageModelV3Prompt[number]): string[] {
+  const lines: string[] = []
+  if (!Array.isArray(msg.content)) return lines
+  const label = msg.role === "user" ? "[Historical user]" : "[Historical assistant]"
+  let textRun: string[] = []
+  const flushText = () => {
+    if (textRun.length > 0) lines.push(`${label}: ${textRun.join("\n")}`)
+    textRun = []
+  }
+  for (const part of msg.content as readonly any[]) {
+    if (!part || typeof part !== "object") continue
+    if (part.type === "text" && msg.role !== "tool") {
+      if (typeof part.text === "string" && part.text.trim()) textRun.push(part.text.trim())
+      continue
+    }
+    if (part.type === "tool-call") {
+      flushText()
+      lines.push(toolCallLine(part))
+      continue
+    }
+    if (part.type === "tool-result") {
+      flushText()
+      lines.push(toolResultLine(part))
+    }
+  }
+  flushText()
+  return lines
+}
+
 function isCompactionCheckpointLine(line: string): boolean {
   return (
     line.includes("<conversation-checkpoint>") ||
@@ -840,12 +957,24 @@ function trimOverBudgetLine(line: string, budget: number): string | undefined {
  * tool calls, tool results, schemas, todos, and approvals — followed by the
  * latest raw user prompt + attachments. Zero `<workspace_tools_bridge>`,
  * zero OpenCode system prompt, zero tool schema injection.
+ * With `includeToolEvidence`, tool calls and tool results are also kept, as
+ * compact `[Tool call]` / `[Tool result]` text lines under the same budget.
  */
 export function buildTextOnlyHandoffPromptBlocks(
   prompt: LanguageModelV3Prompt,
-  options?: { readonly maxChars?: number },
+  options?: {
+    readonly maxChars?: number
+    /**
+     * Also replay tool calls and tool results as `[Tool call]` / `[Tool result]`
+     * text lines. Used for `generate` requests, where the /goal judge must see
+     * command output, not only the assistant's claims about it.
+     */
+    readonly includeToolEvidence?: boolean
+  },
 ): AcpContentBlock[] {
   const maxChars = options?.maxChars ?? 16_000
+  const includeToolEvidence = options?.includeToolEvidence === true
+  const header = includeToolEvidence ? TOOL_EVIDENCE_HANDOFF_HEADER : TEXT_ONLY_HANDOFF_HEADER
   const nonSystem = prompt.filter((m) => m.role !== "system")
   if (nonSystem.length === 0) {
     return [{ type: "text", text: "Continue." }]
@@ -854,10 +983,15 @@ export function buildTextOnlyHandoffPromptBlocks(
 
   const lines: string[] = []
   for (const msg of priorMsgs) {
-    if (msg.role !== "user" && msg.role !== "assistant") continue
+    const replayable = msg.role === "user" || msg.role === "assistant" || (includeToolEvidence && msg.role === "tool")
+    if (!replayable) continue
     // Local plugin status/cooldown notices are harness output, not conversation
     // history — never send them upstream as `[Historical assistant]` lines.
     if (isLocalStatusMessage(msg as any)) continue
+    if (includeToolEvidence) {
+      lines.push(...historyLinesWithToolEvidence(msg))
+      continue
+    }
     const text = extractHistoryText(msg)
     if (!text) continue
     lines.push(msg.role === "user" ? `[Historical user]: ${text}` : `[Historical assistant]: ${text}`)
@@ -865,7 +999,7 @@ export function buildTextOnlyHandoffPromptBlocks(
 
   // Newest-first budget: drop oldest non-checkpoint lines first so the latest
   // compaction checkpoint summary survives alongside the newest turns.
-  const framingOverhead = TEXT_ONLY_HANDOFF_HEADER.length
+  const framingOverhead = header.length
   const budget = Math.max(0, maxChars - framingOverhead)
   let total = lines.reduce((sum, l) => sum + l.length + 2, 0)
   let pinnedCheckpointIdx = -1
@@ -927,7 +1061,7 @@ export function buildTextOnlyHandoffPromptBlocks(
   if (lines.length > 0) {
     blocks.push({
       type: "text",
-      text: `${TEXT_ONLY_HANDOFF_HEADER}\n${lines.join("\n\n")}\n`,
+      text: `${header}\n${lines.join("\n\n")}\n`,
     })
   }
 

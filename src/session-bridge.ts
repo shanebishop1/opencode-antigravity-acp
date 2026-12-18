@@ -3513,7 +3513,12 @@ export class SessionBridgeManager {
     // evidence turns, so it gets the same room as a post-compaction handoff.
     const ephemeralMaxChars =
       requestKind === "compaction" ? 128_000 : requestKind === "generate" ? 96_000 : 24_000
-    const promptBlocks = buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: ephemeralMaxChars })
+    // The /goal judge must see command output, not only the assistant's claims
+    // about it, so `generate` also replays tool calls and results as text.
+    const promptBlocks = buildTextOnlyHandoffPromptBlocks(options.prompt, {
+      maxChars: ephemeralMaxChars,
+      includeToolEvidence: requestKind === "generate",
+    })
     if (systemTexts.length > 0) {
       promptBlocks.unshift({ type: "text", text: `${systemTexts.join("\n\n")}\n` })
     }
