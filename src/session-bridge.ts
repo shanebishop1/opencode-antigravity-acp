@@ -455,7 +455,12 @@ export class AntigravityQuotaError extends Error {
     this.bucket = opts.bucket
     this.retryAfterMs = opts.retryAfterMs
     this.responseHeaders = { "retry-after": String(Math.max(1, Math.ceil(opts.retryAfterMs / 1000))) }
-    this.responseBody = JSON.stringify({ error: { code: "RESOURCE_EXHAUSTED", status: "RESOURCE_EXHAUSTED", message } })
+    // "insufficient_quota" is one of OpenCode's quota codes: core classifies the error as QuotaExceeded
+    // (provider.quota), which is not retryable. A 429 without it is a RateLimit, which core retries by itself
+    // against Google on paths that have no retry hook (/goal judge, one-shot generate, compaction), waiting up
+    // to 15 min per attempt. In a session turn the retry hook still runs, so a fallback plugin can still retry
+    // on another model.
+    this.responseBody = JSON.stringify({ error: { code: "insufficient_quota", status: "RESOURCE_EXHAUSTED", message } })
     this.code = opts.code
   }
 }

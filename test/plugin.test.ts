@@ -4159,6 +4159,8 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
     expect(err?.error?.isRetryable).toBe(false)
     expect(Number(err?.error?.responseHeaders?.["retry-after"])).toBe(Math.ceil(stated / 1000))
     expect(JSON.parse(err?.error?.responseBody).error.status).toBe("RESOURCE_EXHAUSTED")
+    // OpenCode reads this code as QuotaExceeded (not retryable), never as a RateLimit it would retry itself.
+    expect(JSON.parse(err?.error?.responseBody).error.code).toBe("insufficient_quota")
     // OpenCode keeps only the message of a plugin error: the reset must be readable from it alone.
     const iso = /Resets at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\./.exec(err?.error?.message)?.[1]
     expect(iso).toBeDefined()
