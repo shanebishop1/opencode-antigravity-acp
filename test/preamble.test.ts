@@ -152,6 +152,8 @@ function mockBridge(onSetModel?: () => void, shared?: SharedBridgeState) {
             throw new Error("prompt exploded")
           }
           prompts.push({ id, blocks })
+          // agy answers every turn; an empty end_turn is an error.
+          options.onUpdate?.(id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } })
           return { stopReason: "end_turn" }
         },
       }

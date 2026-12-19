@@ -31,13 +31,18 @@ import { resolveAutoCompactOverride } from "./compaction-config.js"
 import { logNativeTool } from "./debug-tools-log.js"
 import {
   ACP_PROVIDER_ID,
+  AGY_NOTICE_PATTERN,
+  QUOTA_BANNER_WORDS,
   API_ERROR_ABORT_PATTERN,
+  isQuotaBannerReply,
   STREAMED_API_ERROR_PATTERN,
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
   extractCompactionCheckpointFingerprint,
   extractToolResultsFromPrompt,
   hasUnseenNonAcpAssistantHistory,
+  agyNoticeHoldStart,
+  quotaBannerResetMs,
   inspectTrailingUserRun,
   isSyntheticRestartAfterError,
   trailingSystemUpdates,
@@ -171,6 +176,14 @@ interface ActiveTurn {
   flushTimer?: ReturnType<typeof setTimeout>
   promptSettled: boolean
   abortedOnApiError?: boolean
+  /** All assistant text agy sent this turn, streamed or held. */
+  messageText?: string
+  /** The reply's last line while it may still be an agy `⚠` notice; streamed once more output follows it. */
+  heldText?: string
+  /** Set once agy sent reasoning or a tool call this turn: the reply is then never read as a bare notice. */
+  otherOutput?: boolean
+  /** Set once agy made a tool call this turn: a quota banner without the ⚠ is then prose. */
+  hadToolCall?: boolean
   /** Set once handleInterrupt tears down this turn so late cancelled prompt settlements are ignored. */
   interrupted?: boolean
   /** Inbox message ID that originated this turn (never treated as a mid-turn steer). */
@@ -366,6 +379,13 @@ export type QuotaBucket = "claude-gpt" | "gemini" | "other"
 
 type CooldownBucket = QuotaBucket | "global"
 
+/** A bucket's breaker: blocked locally until `until`; `resetsAt` is the reset agy stated, if any. */
+type CooldownRecord = {
+  readonly until: number
+  readonly reason: string
+  readonly resetsAt?: number
+}
+
 const COOLDOWN_BUCKETS: readonly CooldownBucket[] = ["global", "claude-gpt", "gemini", "other"]
 
 /**
@@ -374,6 +394,9 @@ const COOLDOWN_BUCKETS: readonly CooldownBucket[] = ["global", "claude-gpt", "ge
  * proc. If it hangs, the proc is torn down so the replacement starts clean.
  */
 const SETTLING_PROMPT_TIMEOUT_MS = 2000
+
+/** A stated quota reset is trusted up to 7 days; a longer one is clamped there. */
+const MAX_STATED_RESET_MS = 7 * 24 * 60 * 60 * 1000
 
 /**
  * Maps a model ID to its upstream quota pool. Claude & GPT models share one
@@ -402,9 +425,19 @@ function isGlobalBreakerError(message: string): boolean {
  * `session.retry` hook returning `{ retry: false }` so standalone OpenCode
  * never auto-retries against Google.
  */
+// The marker the AI SDK's APICallError.isInstance checks. OpenCode classifies only an APICallError by its HTTP
+// status and headers; any other thrown error becomes "provider.unknown", which never reaches the session retry
+// hook, so a model-fallback plugin could switch the model but never re-run the failed turn on it.
+const AI_API_CALL_ERROR_MARKER = Symbol.for("vercel.ai.error.AI_APICallError")
+
 export class AntigravityQuotaError extends Error {
   readonly statusCode = 429
   readonly isRetryable = false
+  readonly url = "acp://antigravity"
+  readonly requestBodyValues = {}
+  readonly responseHeaders: Record<string, string>
+  readonly responseBody: string
+  readonly [AI_API_CALL_ERROR_MARKER] = true
   readonly retryAfterMs: number
   readonly bucket: QuotaBucket
   readonly code: "quota_cooldown" | "circuit_open"
@@ -421,6 +454,13 @@ export class AntigravityQuotaError extends Error {
     this.name = "AntigravityQuotaError"
     this.bucket = opts.bucket
     this.retryAfterMs = opts.retryAfterMs
+    this.responseHeaders = { "retry-after": String(Math.max(1, Math.ceil(opts.retryAfterMs / 1000))) }
+    // "insufficient_quota" is one of OpenCode's quota codes: core classifies the error as QuotaExceeded
+    // (provider.quota), which is not retryable. A 429 without it is a RateLimit, which core retries by itself
+    // against Google on paths that have no retry hook (/goal judge, one-shot generate, compaction), waiting up
+    // to 15 min per attempt. In a session turn the retry hook still runs, so a fallback plugin can still retry
+    // on another model.
+    this.responseBody = JSON.stringify({ error: { code: "insufficient_quota", status: "RESOURCE_EXHAUSTED", message } })
     this.code = opts.code
   }
 }
@@ -662,7 +702,7 @@ export class SessionBridgeManager {
   private onCatalogChanged?: () => void
   private discoverModelsFn: (cwd: string) => Promise<readonly AcpDiscoveredModel[]>
   private createProcFn: (options: AcpProcessOptions) => AcpProcess
-  private cooldownsByBucket = new Map<CooldownBucket, { until: number; reason: string }>()
+  private cooldownsByBucket = new Map<CooldownBucket, CooldownRecord>()
   private cooldownLoadPromise?: Promise<void> | null
   private disposed = false
   private activeProcs = new Set<AcpProcess>()
@@ -938,13 +978,18 @@ export class SessionBridgeManager {
         }
         const applyRecord = (bucket: CooldownBucket, val: unknown) => {
           if (val && typeof val === "object") {
-            const { until, reason } = val as { readonly until?: unknown; readonly reason?: unknown }
+            const { until, reason, resetsAt } = val as {
+              readonly until?: unknown
+              readonly reason?: unknown
+              readonly resetsAt?: unknown
+            }
             if (typeof until === "number" && until > Date.now()) {
               const cur = this.cooldownsByBucket.get(bucket)
               if (!cur || until > cur.until) {
                 this.cooldownsByBucket.set(bucket, {
                   until,
                   reason: typeof reason === "string" ? reason : "upstream error",
+                  ...(typeof resetsAt === "number" ? { resetsAt } : {}),
                 })
               }
             }
@@ -960,25 +1005,70 @@ export class SessionBridgeManager {
     return this.cooldownLoadPromise
   }
 
-  private persistCooldownForBucket(bucket: CooldownBucket, until: number, reason: string): void {
+  private persistCooldownForBucket(bucket: CooldownBucket, rec: CooldownRecord): void {
     try {
       Effect.runFork(
         this.ctx.storage
-          .set(`${COOLDOWN_STORAGE_KEY}:${bucket}`, { until, reason })
+          .set(`${COOLDOWN_STORAGE_KEY}:${bucket}`, rec)
           .pipe(Effect.catch(() => Effect.void)),
       )
     } catch {}
   }
 
+  /**
+   * Blocks `bucket` locally for 60s, so a refilled quota is seen soon. `resetsAt` keeps the reset agy stated,
+   * so every later cooldown error still reports it to the City and model-fallback.
+   */
   private tripCircuitBreaker(
     reason: string,
     bucket: CooldownBucket = "global",
-  ): { until: number; reason: string } {
+    resetsAt?: number,
+  ): CooldownRecord {
     const until = Date.now() + 60_000
-    const trimmed = reason.trim().slice(0, 180)
-    this.cooldownsByBucket.set(bucket, { until, reason: trimmed })
-    this.persistCooldownForBucket(bucket, until, trimmed)
-    return { until, reason: trimmed }
+    const rec: CooldownRecord = {
+      until,
+      reason: reason.trim().slice(0, 180),
+      ...(resetsAt !== undefined ? { resetsAt } : {}),
+    }
+    this.cooldownsByBucket.set(bucket, rec)
+    this.persistCooldownForBucket(bucket, rec)
+    return rec
+  }
+
+  /**
+   * Trips `bucket`'s breaker and builds the typed quota error. When the text is agy's "Individual quota
+   * reached" or "Third-party quota reached" banner with a reset it can read, the error and the breaker record carry that reset: OpenCode keeps only
+   * the message of a plugin error, so "Resets at <ISO>" in it is what the City's session ledger and
+   * exaskill.model-fallback read to cool the combo until then.
+   */
+  private tripQuotaError(text: string, bucket: QuotaBucket): AntigravityQuotaError {
+    const stated = QUOTA_BANNER_WORDS.test(text) ? quotaBannerResetMs(text) : undefined
+    const resetMs = stated === undefined ? undefined : Math.min(stated, MAX_STATED_RESET_MS)
+    const rec = this.tripCircuitBreaker(text, bucket, resetMs === undefined ? undefined : Date.now() + resetMs)
+    if (resetMs === undefined || rec.resetsAt === undefined) {
+      return new AntigravityQuotaError(
+        `Antigravity ACP quota limit reached (${bucket} pool; cooldown 60s): ${text.trim()}`,
+        { bucket, retryAfterMs: Math.max(1000, rec.until - Date.now()), code: "quota_cooldown" },
+      )
+    }
+    return new AntigravityQuotaError(
+      `Antigravity ACP quota limit reached (${bucket} pool; account quota): ${text.trim()} Resets at ${new Date(rec.resetsAt).toISOString()}.`,
+      { bucket, retryAfterMs: resetMs, code: "quota_cooldown" },
+    )
+  }
+
+  /**
+   * The error for a turn whose whole reply was one agy `⚠` notice other than the quota banner (rate limit,
+   * sign-in, overload). It trips the pool's 60s breaker and reports that cooldown: exaskill.model-fallback
+   * switches models only on an Antigravity message matching "Antigravity ACP quota (limit reached|cooldown
+   * active)", so this is the shape it fails over on.
+   */
+  private noticeCooldownError(text: string, bucket: QuotaBucket): AntigravityQuotaError {
+    const rec = this.tripCircuitBreaker(text, bucket)
+    return new AntigravityQuotaError(
+      `Antigravity ACP quota cooldown active (60s remaining; ${bucket} pool) after agy ended the turn with only this notice: ${text.trim()}`,
+      { bucket, retryAfterMs: Math.max(1000, rec.until - Date.now()), code: "circuit_open" },
+    )
   }
 
   /** Effective cooldown for a model: the global breaker wins, else its quota pool. */
@@ -1911,12 +2001,16 @@ export class SessionBridgeManager {
     })
   }
 
-  private makePoolCooldownError(cooldown: {
-    until: number
-    reason: string
-    bucket: QuotaBucket
-  }): AntigravityQuotaError {
-    const remainingMs = Math.max(1000, cooldown.until - Date.now())
+  private makePoolCooldownError(cooldown: CooldownRecord & { readonly bucket: QuotaBucket }): AntigravityQuotaError {
+    const now = Date.now()
+    if (cooldown.resetsAt !== undefined && cooldown.resetsAt > now) {
+      // Report the reset agy stated, not the short local breaker, so this error never shortens the block.
+      return new AntigravityQuotaError(
+        `Antigravity ACP quota cooldown active (${cooldown.bucket} pool; account quota): ${cooldown.reason} Resets at ${new Date(cooldown.resetsAt).toISOString()}.`,
+        { bucket: cooldown.bucket, retryAfterMs: cooldown.resetsAt - now, code: "circuit_open" },
+      )
+    }
+    const remainingMs = Math.max(1000, cooldown.until - now)
     const secs = Math.ceil(remainingMs / 1000)
     return new AntigravityQuotaError(
       `Antigravity ACP quota cooldown active (${secs}s remaining; ${cooldown.bucket} pool): ${cooldown.reason}`,
@@ -2786,6 +2880,8 @@ export class SessionBridgeManager {
       })
     }
 
+    turn.otherOutput = true
+    turn.hadToolCall = true
     const toolCallId = `oc_question_${++turn.partSeq}_${Math.random().toString(36).slice(2, 8)}`
     const result = await new Promise<McpCallToolResult>((resolve) => {
       turn.pendingMcpCalls.set(toolCallId, {
@@ -2858,6 +2954,8 @@ export class SessionBridgeManager {
         resolve,
       }
       turn.pendingMcpCalls.set(toolCallId, entry)
+      turn.otherOutput = true
+      turn.hadToolCall = true
 
       const onAbort = () => {
         if (!entry.resolved) {
@@ -3009,7 +3107,41 @@ export class SessionBridgeManager {
     turn.bufferedParts.push(part)
   }
 
+  private streamText(turn: ActiveTurn, text: string): void {
+    if (turn.openReasoningId) {
+      const rid = turn.openReasoningId
+      turn.openReasoningId = undefined
+      this.emitPart(turn, {
+        type: "reasoning-end",
+        id: rid,
+        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+      })
+    }
+    if (!turn.openTextId) {
+      turn.openTextId = `t_${++turn.partSeq}`
+      this.emitPart(turn, {
+        type: "text-start",
+        id: turn.openTextId,
+        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+      })
+    }
+    this.emitPart(turn, {
+      type: "text-delta",
+      id: turn.openTextId,
+      delta: text,
+    })
+  }
+
+  /** Streams held opening text as ordinary text: more output came, or the turn ends another way. */
+  private releaseHeldText(turn: ActiveTurn): void {
+    const held = turn.heldText
+    if (held === undefined) return
+    turn.heldText = undefined
+    this.streamText(turn, held)
+  }
+
   private closeOpenBlocks(turn: ActiveTurn): void {
+    this.releaseHeldText(turn)
     if (turn.openReasoningId) {
       const id = turn.openReasoningId
       turn.openReasoningId = undefined
@@ -3031,6 +3163,8 @@ export class SessionBridgeManager {
   }
 
   private finishControllerWithError(turn: ActiveTurn, error: Error): void {
+    // A line held as a possible agy notice is part of the reply: an abort, exit or failed prompt keeps it.
+    this.releaseHeldText(turn)
     const ctrl = this.detachController(turn)
     if (!ctrl) {
       turn.bufferedParts.push({ type: "error", error })
@@ -3118,6 +3252,8 @@ export class SessionBridgeManager {
       if (typeof text !== "string" || text.length === 0) return
       if (this.settleBackgroundedNativeTools(s, turn)) return
       this.markTurnReceivedAcpUpdate(s, turn)
+      turn.otherOutput = true
+      this.releaseHeldText(turn)
       if (turn.openTextId) {
         const tid = turn.openTextId
         turn.openTextId = undefined
@@ -3144,11 +3280,14 @@ export class SessionBridgeManager {
     }
 
     if (kind === "agent_message_chunk") {
-      const text = (update.content as any)?.text
-      if (typeof text !== "string" || text.length === 0) return
+      const chunk = (update.content as any)?.text
+      if (typeof chunk !== "string" || chunk.length === 0) return
+      // Held opening text joins the new chunk, so a banner split across chunks is read whole.
+      const text = (turn.heldText ?? "") + chunk
 
       if (STREAMED_API_ERROR_PATTERN.test(text)) {
         turn.abortedOnApiError = true
+        turn.heldText = undefined
         if (isGlobalBreakerError(text)) {
           // Fatal/auth-level: trip the global breaker and tear the session down.
           const rec = this.tripCircuitBreaker(text, "global")
@@ -3182,20 +3321,12 @@ export class SessionBridgeManager {
           // session intact (proc, acpSessionId, and storage all preserved) so
           // switching to a healthy model in another pool resumes seamlessly.
           const bucket = quotaBucketForModel(s.lastModelId ?? "")
-          const rec = this.tripCircuitBreaker(text, bucket)
-          s.lastError = rec.reason
+          const error = this.tripQuotaError(text, bucket)
+          s.lastError = text.trim().slice(0, 180)
           if (s.proc && !s.proc.isClosed && s.acpSessionId) {
             s.proc.notifyCancel(s.acpSessionId)
           }
-
-          this.finishTurnWithError(
-            s,
-            turn,
-            new AntigravityQuotaError(
-              `Antigravity ACP quota limit reached (${bucket} pool; cooldown 60s): ${text.trim()}`,
-              { bucket, retryAfterMs: Math.max(1000, rec.until - Date.now()), code: "quota_cooldown" },
-            ),
-          )
+          this.finishTurnWithError(s, turn, error)
         }
         this.notifyChanged(s.sessionID)
         return
@@ -3203,32 +3334,19 @@ export class SessionBridgeManager {
 
       if (this.settleBackgroundedNativeTools(s, turn)) return
       this.markTurnReceivedAcpUpdate(s, turn)
-      if (turn.openReasoningId) {
-        const rid = turn.openReasoningId
-        turn.openReasoningId = undefined
-        this.emitPart(turn, {
-          type: "reasoning-end",
-          id: rid,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-        })
-      }
-      if (!turn.openTextId) {
-        turn.openTextId = `t_${++turn.partSeq}`
-        this.emitPart(turn, {
-          type: "text-start",
-          id: turn.openTextId,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-        })
-      }
-      this.emitPart(turn, {
-        type: "text-delta",
-        id: turn.openTextId,
-        delta: text,
-      })
+      turn.messageText = (turn.messageText ?? "") + chunk
+      // agy reports some failures only as one `⚠` notice line and then a normal end_turn, alone or after part
+      // of a reply. Hold the last line while it may still be such a notice; finalizeTurnStop decides once the
+      // turn ends, and any further text, reasoning or tool call releases it as ordinary text.
+      const holdAt = agyNoticeHoldStart(text)
+      if (holdAt > 0) this.streamText(turn, text.slice(0, holdAt))
+      turn.heldText = holdAt < text.length ? text.slice(holdAt) : undefined
       return
     }
 
     if (kind === "tool_call" || kind === "tool_call_update") {
+      turn.otherOutput = true
+      turn.hadToolCall = true
       const callId = String(update.toolCallId ?? "")
       if (!callId || turn.relayedUpdateIds.has(callId)) return
 
@@ -3386,7 +3504,64 @@ export class SessionBridgeManager {
     turn.activeNativeTools.clear()
   }
 
+  /**
+   * The error for a settled reply that must not end as a clean success, or undefined. agy ends some failures
+   * as a normal `end_turn` that carries only a notice (1.5.32: "⚠ Individual quota reached. … Resets in
+   * 117h10m48s."), and a turn may end with no reply at all.
+   * - A quota banner ("Individual" or "Third-party") as the reply's last line, with nothing after it, is the
+   *   typed quota error; the text before it stays in the failed message. Without the ⚠ it counts only as the
+   *   whole reply of a turn with no tool call (`isQuotaBannerReply`).
+   * - Any other agy service notice counts only when it is the whole reply and the turn had no reasoning or
+   *   tool call: a model often ends a real answer with a `⚠` line. `generate` requests (the /goal judge,
+   *   /btw) never take this path, because their answer is the model's own verdict.
+   * - An empty `end_turn` or refusal is a plain error: no cooldown, no failover.
+   * `reply.tail` is the reply's last line while it may still be a notice (held, not streamed).
+   */
+  private settledReplyError(
+    reply: {
+      readonly text: string
+      readonly tail: string | undefined
+      readonly otherOutput: boolean
+      readonly hadToolCall: boolean
+    },
+    stopReason: string | undefined,
+    bucket: QuotaBucket,
+    requestKind?: string,
+  ): Error | undefined {
+    if (stopReason === "refusal" && reply.text.trim() === "") {
+      return new Error('Antigravity ACP refused the request (stopReason "refusal") and sent no reply.')
+    }
+    if (stopReason !== "end_turn") return undefined
+    if (isQuotaBannerReply(reply)) return this.tripQuotaError(reply.tail!, bucket)
+    if (reply.otherOutput) return undefined
+    if (requestKind !== "generate" && AGY_NOTICE_PATTERN.test(reply.text)) {
+      return this.noticeCooldownError(reply.text, bucket)
+    }
+    if (reply.text.trim() === "") return new Error("Antigravity ACP: agy ended the turn with no reply.")
+    return undefined
+  }
+
   private finalizeTurnStop(s: BridgeSession, turn: ActiveTurn): void {
+    // Only a still-held line can be the notice: later text, reasoning or a tool call released it as prose.
+    const replyError = this.settledReplyError(
+      {
+        text: turn.messageText ?? "",
+        tail: turn.heldText,
+        otherOutput: turn.otherOutput === true,
+        hadToolCall: turn.hadToolCall === true,
+      },
+      turn.promptResult?.stopReason,
+      quotaBucketForModel(s.lastModelId ?? ""),
+    )
+    if (replyError) {
+      // A notice is the error's message; it is not also streamed as assistant text. Text before it was.
+      turn.heldText = undefined
+      this.clearSteerCheckTimer(turn)
+      s.lastError = replyError.message.slice(0, 180)
+      this.finishTurnWithError(s, turn, replyError)
+      this.notifyChanged(s.sessionID)
+      return
+    }
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer)
       turn.flushTimer = undefined
@@ -3488,11 +3663,7 @@ export class SessionBridgeManager {
       if (activeCooldown.bucket !== "global") {
         return {
           stream: this.createImmediateErrorStream(
-            this.makePoolCooldownError({
-              until: activeCooldown.until,
-              reason: activeCooldown.reason,
-              bucket: activeCooldown.bucket,
-            }),
+            this.makePoolCooldownError({ ...activeCooldown, bucket: activeCooldown.bucket }),
           ),
         }
       }
@@ -3528,6 +3699,9 @@ export class SessionBridgeManager {
     let openTextId: string | undefined
     let openReasoningId: string | undefined
     let ephemeralContextUsed: number | undefined
+    let ephemeralText = ""
+    let ephemeralOtherOutput = false
+    let ephemeralHadToolCall = false
     let partSeq = 0
     let acpSessionId: string | undefined
     let proc: AcpProcess | undefined
@@ -3658,9 +3832,14 @@ export class SessionBridgeManager {
                   }
                   return
                 }
+                if (kind === "tool_call" || kind === "tool_call_update") {
+                  ephemeralOtherOutput = true
+                  ephemeralHadToolCall = true
+                }
                 if (kind === "agent_thought_chunk") {
                   const text = (update.content as any)?.text
                   if (typeof text !== "string" || text.length === 0) return
+                  ephemeralOtherOutput = true
                   if (!openReasoningId) {
                     openReasoningId = `r_${++partSeq}`
                     safeEnqueue({
@@ -3673,6 +3852,7 @@ export class SessionBridgeManager {
                 } else if (kind === "agent_message_chunk") {
                   const text = (update.content as any)?.text
                   if (typeof text !== "string" || text.length === 0) return
+                  ephemeralText += text
                   if (openReasoningId) {
                     safeEnqueue({
                       type: "reasoning-end",
@@ -3722,6 +3902,22 @@ export class SessionBridgeManager {
               }
             }
             closeBlocks()
+            // A title, compaction or model-fallback probe answered only by an agy notice failed, too.
+            const replyError = this.settledReplyError(
+              {
+                text: ephemeralText,
+                tail: ephemeralText.slice(agyNoticeHoldStart(ephemeralText)) || undefined,
+                otherOutput: ephemeralOtherOutput,
+                hadToolCall: ephemeralHadToolCall,
+              },
+              result?.stopReason,
+              quotaBucketForModel(modelID),
+              requestKind,
+            )
+            if (replyError) {
+              safeError(replyError)
+              return
+            }
             safeEnqueue({
               type: "finish",
               finishReason: {
@@ -3736,17 +3932,11 @@ export class SessionBridgeManager {
             if (closed) return
             const error = err instanceof Error ? err : new Error(String(err))
             if (API_ERROR_ABORT_PATTERN.test(error.message) || isStructuredQuotaError(err)) {
-              const bucket = isGlobalBreakerError(error.message) ? "global" : quotaBucketForModel(modelID)
-              const rec = this.tripCircuitBreaker(error.message, bucket)
               closeBlocks()
-              if (bucket !== "global") {
-                safeError(
-                  new AntigravityQuotaError(
-                    `Antigravity ACP quota limit reached (${bucket} pool; cooldown 60s): ${error.message}`,
-                    { bucket, retryAfterMs: Math.max(1000, rec.until - Date.now()), code: "quota_cooldown" },
-                  ),
-                )
+              if (!isGlobalBreakerError(error.message)) {
+                safeError(this.tripQuotaError(error.message, quotaBucketForModel(modelID)))
               } else {
+                this.tripCircuitBreaker(error.message, "global")
                 const tid = `t_${++partSeq}`
                 safeEnqueue({ type: "text-start", id: tid, providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } })
                 safeEnqueue({
@@ -3963,11 +4153,7 @@ export class SessionBridgeManager {
           if (activeCooldown.bucket !== "global") {
             return {
               stream: bridge.createImmediateErrorStream(
-                bridge.makePoolCooldownError({
-                  until: activeCooldown.until,
-                  reason: activeCooldown.reason,
-                  bucket: activeCooldown.bucket,
-                }),
+                bridge.makePoolCooldownError({ ...activeCooldown, bucket: activeCooldown.bucket }),
               ),
             }
           }
@@ -4035,11 +4221,7 @@ export class SessionBridgeManager {
             if (postSettleCooldown.bucket !== "global") {
               return {
                 stream: bridge.createImmediateErrorStream(
-                  bridge.makePoolCooldownError({
-                    until: postSettleCooldown.until,
-                    reason: postSettleCooldown.reason,
-                    bucket: postSettleCooldown.bucket,
-                  }),
+                  bridge.makePoolCooldownError({ ...postSettleCooldown, bucket: postSettleCooldown.bucket }),
                 ),
               }
             }
@@ -4497,19 +4679,12 @@ export class SessionBridgeManager {
                   // live proc, session id, and storage so a healthy pool
                   // resumes the same session seamlessly.
                   const bucket = quotaBucketForModel(s.lastModelId ?? modelID)
-                  const rec = bridge.tripCircuitBreaker(error.message, bucket)
-                  s.lastError = rec.reason
+                  const quotaError = bridge.tripQuotaError(error.message, bucket)
+                  s.lastError = error.message.trim().slice(0, 180)
                   if (!proc.isClosed) {
                     proc.notifyCancel(acpSessionId)
                   }
-                  bridge.finishTurnWithError(
-                    s,
-                    turn,
-                    new AntigravityQuotaError(
-                      `Antigravity ACP quota limit reached (${bucket} pool; cooldown 60s): ${error.message}`,
-                      { bucket, retryAfterMs: Math.max(1000, rec.until - Date.now()), code: "quota_cooldown" },
-                    ),
-                  )
+                  bridge.finishTurnWithError(s, turn, quotaError)
                 }
                 bridge.notifyChanged(sessionID)
                 return

@@ -581,6 +581,7 @@ describe("OpenCode compaction config sync to AGY_CLI_AUTO_COMPACT_OVERRIDE", () 
             for (const used of tc.usedUpdates) {
               opts.onUpdate?.(sid, { sessionUpdate: "usage_update", used, size: 1_048_576 })
             }
+            opts.onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } })
             return { stopReason: "end_turn", usage: tc.promptUsage }
           }),
       })

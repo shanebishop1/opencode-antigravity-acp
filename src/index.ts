@@ -78,6 +78,27 @@ export function summarizeTitleFromMessages(messages: readonly any[]): string | u
   return hasNonTextUserPart ? "Attachment" : undefined
 }
 
+/**
+ * The model the session has selected now, or undefined when it cannot be read. A failure to read is never
+ * an error here: the caller falls back to its safe default.
+ */
+export function currentSessionModel(
+  ctx: any,
+  sessionID: string,
+): Effect.Effect<{ providerID: string; id: string } | undefined> {
+  if (typeof ctx?.session?.get !== "function" || typeof sessionID !== "string") return Effect.succeed(undefined)
+  return Effect.suspend(() => ctx.session.get({ sessionID }) as Effect.Effect<any, unknown>).pipe(
+    Effect.map((info: any) => {
+      const model = info?.model ?? info?.data?.model
+      return typeof model?.providerID === "string" && typeof model?.id === "string"
+        ? { providerID: model.providerID, id: model.id }
+        : undefined
+    }),
+    Effect.catch(() => Effect.succeed(undefined)),
+    Effect.catchDefect(() => Effect.succeed(undefined)),
+  )
+}
+
 export default Plugin.define({
   id: ACP_PROVIDER_ID,
   effect: (ctx) =>
@@ -223,18 +244,26 @@ export default Plugin.define({
       // errors against Google. Downstream fallback plugins (like exaskill.model-fallback)
       // register after provider hooks, so they still see the quota error, switch to
       // another provider, and override `decision` to retry immediately on the fallback.
+      // OpenCode runs every retry hook on one decision object, and the last writer wins. A fallback plugin that
+      // loads before this package (any file plugin does) sets `retry: true` after switching the session to
+      // another provider; vetoing then would cancel that retry and fail the turn. So veto only while the session
+      // is still on Antigravity: that is the blind retry against Google this hook exists to stop. When the
+      // session's model cannot be read, veto (the old, safe behaviour).
       yield* ctx.session.hook(
         "retry",
         (input: any) =>
-          Effect.sync(() => {
+          Effect.gen(function* () {
             const msg = typeof input?.error?.message === "string" ? input.error.message : ""
-            if (
+            const quota =
               input?.error?.type === "provider.quota" ||
               input?.error?.type === "provider.rate-limit" ||
               /Antigravity ACP quota/i.test(msg)
-            ) {
-              input.decision = { retry: false }
+            if (!quota) return
+            if (input?.decision?.retry === true) {
+              const current = yield* currentSessionModel(ctx, input.sessionID)
+              if (current !== undefined && current.providerID !== ACP_PROVIDER_ID) return
             }
+            input.decision = { retry: false }
           }),
         { providerID: ACP_PROVIDER_ID as any },
       )

@@ -3,6 +3,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { Effect, Stream } from "effect"
+import { APICallError } from "@ai-sdk/provider"
 import {
   AgyNotFoundError,
   FALLBACK_MODELS,
@@ -18,7 +19,11 @@ import {
 } from "../src/acp-client.js"
 import {
   ACP_PROVIDER_ID,
+  AGY_NOTICE_PATTERN,
   API_ERROR_ABORT_PATTERN,
+  QUOTA_BANNER_PATTERN,
+  mayBecomeAgyNotice,
+  quotaBannerResetMs,
   TEXT_ONLY_HANDOFF_HEADER,
   TOOL_EVIDENCE_HANDOFF_HEADER,
   UNSAFE_INTERNAL_SIGNATURE,
@@ -94,6 +99,35 @@ async function readAllParts(stream: ReadableStream<any>) {
     parts.push(value)
   }
   return parts
+}
+
+/** Real agy answers every turn, and an empty end_turn is an error, so fake agy prompts reply first. */
+const AGY_REPLY = { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } as const
+
+/**
+ * Wraps a fake agy for tests about other behaviour: a prompt that settles end_turn without a reply, reasoning
+ * or tool call answers "ok" first.
+ */
+function answering(createProc: (opts: any) => any) {
+  const wrapped = new WeakSet<object>()
+  return (opts: any) => {
+    const answered = new Set<string>()
+    const onUpdate = (sid: string, update: any) => {
+      if (/^(agent_message_chunk|agent_thought_chunk|tool_call)/.test(update?.sessionUpdate ?? "")) answered.add(sid)
+      opts.onUpdate?.(sid, update)
+    }
+    const proc = createProc({ ...opts, onUpdate })
+    if (wrapped.has(proc)) return proc
+    wrapped.add(proc)
+    const prompt = proc.prompt
+    proc.prompt = async (sid: string, ...rest: any[]) => {
+      answered.delete(sid)
+      const result = await prompt.call(proc, sid, ...rest)
+      if (result?.stopReason === "end_turn" && !answered.has(sid)) onUpdate(sid, AGY_REPLY)
+      return result
+    }
+    return proc
+  }
 }
 
 async function waitFor(cond: () => boolean, ms = 5000): Promise<void> {
@@ -809,6 +843,7 @@ describe("History sanitizer & cross-model context handoff", () => {
         setConfigOption: async () => {},
         prompt: async (_sid: string, prompt: any[]) => {
           capturedPrompt = prompt
+          ;(bridge as any).handleAcpUpdate(s, AGY_REPLY)
           return { stopReason: "end_turn" }
         },
       }
@@ -989,6 +1024,7 @@ describe("History sanitizer & cross-model context handoff", () => {
           setConfigOption: async () => {},
           prompt: async (_sid: string, prompt: any[]) => {
             capturedPrompt = prompt
+            ;(bridge as any).handleAcpUpdate(s, AGY_REPLY)
             return { stopReason: "end_turn" }
           },
         }
@@ -1023,6 +1059,7 @@ describe("History sanitizer & cross-model context handoff", () => {
           setConfigOption: async () => {},
           prompt: async (_sid: string, prompt: any[]) => {
             capturedPrompt = prompt
+            ;(bridge as any).handleAcpUpdate(s, AGY_REPLY)
             return { stopReason: "end_turn" }
           },
         }
@@ -1216,7 +1253,7 @@ describe("History sanitizer & cross-model context handoff", () => {
       return fake
     }
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: () => makeFakeProc(),
+      createProc: answering(() => makeFakeProc()),
     })
 
     const st = await bridge.warmSession("ses-warm-1")
@@ -1278,7 +1315,7 @@ describe("History sanitizer & cross-model context handoff", () => {
       return fake
     }
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: () => makeFakeProc(),
+      createProc: answering(() => makeFakeProc()),
     })
 
     // Warm creates the ACP session before contextSnapshot exists (empty tools).
@@ -1348,7 +1385,7 @@ describe("History sanitizer & cross-model context handoff", () => {
       return fake
     }
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: () => makeFakeProc(),
+      createProc: answering(() => makeFakeProc()),
     })
 
     await bridge.warmSession("")
@@ -1512,7 +1549,7 @@ describe("History sanitizer & cross-model context handoff", () => {
       return fake
     }
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: () => makeFakeProc(),
+      createProc: answering(() => makeFakeProc()),
     })
 
     // Turn 1 on claude-opus-5-5 hits pool quota.
@@ -1903,7 +1940,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     const exits: any[] = []
     const resumed: string[] = []
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: ({ onExit }) => {
+      createProc: answering(({ onExit }) => {
         const proc = makeIdleFakeProc()
         proc.resumeSession = async ({ sessionId }: any) => {
           resumed.push(sessionId)
@@ -1912,7 +1949,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
         exits.push(onExit)
         procs.push(proc)
         return proc
-      },
+      }),
     })
     try {
       for (let i = 0; i < 93; i++) {
@@ -1989,11 +2026,11 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     proc.cancel = async () => cancelled.resolve()
     let created = false
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: () => {
+      createProc: answering(() => {
         if (created) return makeIdleFakeProc()
         created = true
         return proc
-      },
+      }),
     })
     try {
       const one = primaryTurn(bridge, "same")
@@ -2096,7 +2133,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     const ctx = makeMockCtx({ [`antigravity-acp:session:${SESSION_ID}`]: "acp-stale" })
     let captured: any[] | undefined
     const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
-      createProc: () => {
+      createProc: answering(() => {
         const fake = makeIdleFakeProc((prompt) => {
           captured = prompt
           return Promise.resolve({ stopReason: "end_turn" })
@@ -2105,7 +2142,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
           throw Object.assign(new Error("session gone"), { acpCode: -32002 })
         }
         return fake as any
-      },
+      }),
     })
     await bridge.warmSession(SESSION_ID)
     await waitFor(() => bridge.getState(SESSION_ID).connected)
@@ -2138,13 +2175,13 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     let captured2: any[] | undefined
     const ctx2 = makeMockCtx({ "antigravity-acp:session:ses-handoff-ok": "acp-live" })
     const bridge2 = new SessionBridgeManager(ctx2, "/tmp/acp-test-dir", undefined, {
-      createProc: () => {
+      createProc: answering(() => {
         const fake = makeIdleFakeProc((prompt) => {
           captured2 = prompt
           return Promise.resolve({ stopReason: "end_turn" })
         })
         return fake as any
-      },
+      }),
     })
     await bridge2.warmSession("ses-handoff-ok")
     await waitFor(() => bridge2.getState("ses-handoff-ok").connected)
@@ -2201,7 +2238,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     let resolveFirst!: (v: any) => void
     const factoryCalls: any[] = []
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: () => {
+      createProc: answering(() => {
         const fake: any = {
           get isClosed() {
             return false
@@ -2232,7 +2269,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
         }
         factoryCalls.push(fake)
         return fake
-      },
+      }),
     })
     const lm = bridge.createLanguageModel("gemini-4-neon")
     const sid = "ses-settle-order"
@@ -2266,7 +2303,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     const factoryCalls: any[] = []
     let promptCalls = 0
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: () => {
+      createProc: answering(() => {
         const state = { disposed: false, closed: false }
         const fake: any = {
           get disposed() {
@@ -2301,7 +2338,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
         }
         factoryCalls.push(fake)
         return fake
-      },
+      }),
     })
     const lm = bridge.createLanguageModel("gemini-4-neon")
     const sid = "ses-settle-hang"
@@ -2738,6 +2775,8 @@ describe("CodeRabbit final 8 findings", () => {
         cancel: async () => {},
         prompt: async () => {
           promptCalls.push("prompt")
+          // The proc is installed directly, so it replies through the bridge.
+          ;(bridge as any).handleAcpUpdate(s, AGY_REPLY)
           return { stopReason: "end_turn" }
         },
         dispose: async () => {},
@@ -2827,7 +2866,7 @@ describe("CodeRabbit final 8 findings", () => {
     }
     let n = 0
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: () => makeProc(n++),
+      createProc: answering(() => makeProc(n++)),
     })
     bridgeRef = bridge
     const lm = bridge.createLanguageModel("gemini-4-neon")
@@ -2880,7 +2919,7 @@ describe("CodeRabbit final 8 findings", () => {
       },
     })
     const bridge1 = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
-      createProc: () => failingResume() as any,
+      createProc: answering(() => failingResume() as any),
     })
     await bridge1.warmSession(SESSION_ID)
     await waitFor(() => (bridge1 as any).getOrCreateSession(SESSION_ID).proc !== undefined)
@@ -2893,7 +2932,7 @@ describe("CodeRabbit final 8 findings", () => {
     // still deliver prior history via handoff (resume fails again → fresh).
     let captured: any[] | undefined
     const bridge2 = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
-      createProc: () => {
+      createProc: answering(() => {
         const base: any = failingResume()
         const origPrompt = base.prompt
         base.prompt = async (_sid: string, prompt: any[]) => {
@@ -2901,7 +2940,7 @@ describe("CodeRabbit final 8 findings", () => {
           return origPrompt()
         }
         return base
-      },
+      }),
     })
     const lm = bridge2.createLanguageModel("gemini-4-neon")
     const acpPrompt = [
@@ -2931,7 +2970,7 @@ describe("Token/context window usage reporting", () => {
   function makeUsageBridge(promptImpl: (onUpdate: any) => (sid: string, prompt: any[]) => Promise<any>) {
     let onUpdateRef: any
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: ({ onUpdate }) => {
+      createProc: answering(({ onUpdate }) => {
         onUpdateRef = onUpdate
         return {
           isClosed: false,
@@ -2949,7 +2988,7 @@ describe("Token/context window usage reporting", () => {
           prompt: promptImpl(onUpdate),
           dispose: async () => {},
         } as any
-      },
+      }),
     })
     return { bridge, getOnUpdate: () => onUpdateRef }
   }
@@ -3680,7 +3719,7 @@ describe("session/resume results and errors, cached catalog on empty discovery",
     const calls = { resume: 0, newSession: 0, prompts: [] as string[] }
     const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
       onCatalogChanged: extra?.onCatalogChanged,
-      createProc: () =>
+      createProc: answering(() =>
         ({
           isClosed: false,
           initialize: async () => ({}),
@@ -3706,7 +3745,7 @@ describe("session/resume results and errors, cached catalog on empty discovery",
             return { stopReason: "end_turn" }
           },
           dispose: async () => {},
-        }) as any,
+        }) as any),
     })
     holder.bridge = bridge
     const turn = async () => {
@@ -4039,6 +4078,610 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
     expect(bannerErr?.error?.name).toBe("AntigravityQuotaError")
     expect(bannerErr?.error?.code).toBe("quota_cooldown")
     expect(bridge.getState("ses-banner-1").cooldownUntil).toBeGreaterThan(Date.now())
+    await bridge.disposeAll()
+  })
+
+  // agy acp 1.5.32 sends exactly this chunk, then `stopReason: "end_turn"`, when the account quota is spent
+  // (probe on 2026-12-16). Before the fix it became an ordinary successful turn whose only text was the banner.
+  const QUOTA_BANNER =
+    "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 118h6m9s.\n"
+
+  // A string is an agent_message_chunk; `{ thought }` is an agent_thought_chunk; `{ update }` is sent as is.
+  type BannerChunk = string | { thought: string } | { update: any }
+  function bannerProc(chunks: BannerChunk[], stopReason = "end_turn", promptError?: Error) {
+    return (opts: any) => {
+      const onUpdate = opts.onUpdate
+      const state = { closed: false }
+      return {
+        get isClosed() {
+          return state.closed
+        },
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "acp-quota-banner" }),
+        resumeSession: async (p: any) => ({ sessionId: p.sessionId }),
+        setModel: async () => {},
+        setMode: async () => {},
+        setConfigOption: async () => {},
+        closeSession: async () => {},
+        notifyCancel: () => {},
+        cancel: async () => {},
+        prompt: async (sid: string) => {
+          for (const c of chunks) {
+            if (typeof c === "string") {
+              onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: c } })
+            } else if ("update" in c) {
+              onUpdate?.(sid, c.update)
+            } else {
+              onUpdate?.(sid, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: c.thought } })
+            }
+          }
+          if (promptError) throw promptError
+          return { stopReason }
+        },
+        dispose: async () => {
+          state.closed = true
+        },
+      } as any
+    }
+  }
+
+  test("quota banner parses the stated reset", () => {
+    expect(QUOTA_BANNER_PATTERN.test(QUOTA_BANNER)).toBe(true)
+    expect(quotaBannerResetMs(QUOTA_BANNER)).toBe(((118 * 60 + 6) * 60 + 9) * 1000)
+    expect(quotaBannerResetMs("⚠ Individual quota reached. Resets in 45m.")).toBe(45 * 60 * 1000)
+    expect(quotaBannerResetMs("⚠ Individual quota reached. Please upgrade.")).toBeUndefined()
+    expect(QUOTA_BANNER_PATTERN.test("The error said ⚠ Individual quota reached. Resets in 1h.")).toBe(false)
+    expect(QUOTA_BANNER_PATTERN.test("⚠ Individual quota reached. Resets in 1h.\nThen I kept working.")).toBe(false)
+  })
+
+  test("agy quota banner ends the turn with a typed quota error carrying the stated reset", async () => {
+    const bridge = new SessionBridgeManager(makeMockCtx(undefined, { codeMode: false }), "/tmp/acp-test-dir", undefined, {
+      createProc: bannerProc([QUOTA_BANNER]),
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const before = Date.now()
+    const res = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      headers: { "x-opencode-session-id": "ses-quota-banner", "x-opencode-request-kind": "primary" },
+    } as any)
+    const parts = await readAllParts(res.stream)
+    const err = parts.find((p) => p.type === "error") as any
+    const stated = ((118 * 60 + 6) * 60 + 9) * 1000
+    expect(err?.error?.name).toBe("AntigravityQuotaError")
+    expect(err?.error?.statusCode).toBe(429)
+    expect(err?.error?.code).toBe("quota_cooldown")
+    expect(err?.error?.retryAfterMs).toBe(stated)
+    expect(err?.error?.message).toContain("Antigravity ACP quota limit reached (gemini pool; account quota)")
+    expect(err?.error?.message).toContain("Individual quota reached")
+    expect(err?.error?.message).not.toMatch(/cooldown \d+s/)
+    // OpenCode classifies only an AI SDK APICallError by status and headers; a plain Error becomes
+    // "provider.unknown", which skips the retry hook, so model fallback could never re-run the turn.
+    expect(APICallError.isInstance(err?.error)).toBe(true)
+    expect(err?.error?.isRetryable).toBe(false)
+    expect(Number(err?.error?.responseHeaders?.["retry-after"])).toBe(Math.ceil(stated / 1000))
+    expect(JSON.parse(err?.error?.responseBody).error.status).toBe("RESOURCE_EXHAUSTED")
+    // OpenCode reads this code as QuotaExceeded (not retryable), never as a RateLimit it would retry itself.
+    expect(JSON.parse(err?.error?.responseBody).error.code).toBe("insufficient_quota")
+    // OpenCode keeps only the message of a plugin error: the reset must be readable from it alone.
+    const iso = /Resets at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\./.exec(err?.error?.message)?.[1]
+    expect(iso).toBeDefined()
+    const at = Date.parse(iso!)
+    expect(at).toBeGreaterThanOrEqual(before + stated)
+    expect(at).toBeLessThanOrEqual(Date.now() + stated)
+    // The banner is not streamed as assistant text and the turn is not a clean end_turn.
+    expect(parts.some((p) => p.type === "text-delta")).toBe(false)
+    expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).not.toBe("end_turn")
+    // The local breaker stays short, so a refilled quota is noticed on the next turn after a minute.
+    const until = bridge.getState("ses-quota-banner").cooldownUntil!
+    expect(until).toBeGreaterThan(Date.now())
+    expect(until).toBeLessThanOrEqual(Date.now() + 60_000)
+    await bridge.disposeAll()
+  })
+
+  test("a reply that quotes the quota banner inside prose stays an ordinary turn", async () => {
+    const bridge = new SessionBridgeManager(makeMockCtx(undefined, { codeMode: false }), "/tmp/acp-test-dir", undefined, {
+      createProc: bannerProc(["When agy prints `⚠ Individual quota reached. Resets in 1h.` the plugin raises an error."]),
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const res = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "explain" }] }],
+      headers: { "x-opencode-session-id": "ses-quota-prose", "x-opencode-request-kind": "primary" },
+    } as any)
+    const parts = await readAllParts(res.stream)
+    expect(parts.some((p) => p.type === "error")).toBe(false)
+    expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("end_turn")
+    expect(bridge.getState("ses-quota-prose").cooldownUntil).toBeNull()
+    await bridge.disposeAll()
+  })
+
+  // exaskill.model-fallback (limits.js ANTIGRAVITY_LIMIT) switches models on an Antigravity error only when its
+  // message matches this, so every notice error must.
+  const MODEL_FALLBACK_LIMIT =
+    /Antigravity ACP quota (?:limit reached|cooldown active)|RESOURCE_EXHAUSTED|Individual quota reached/i
+  const RESETS_AT_ISO = /Resets at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\./
+
+  async function runBannerTurn(sid: string, proc: ReturnType<typeof bannerProc>, model = "gemini-4-neon", kind = "primary") {
+    const bridge = new SessionBridgeManager(makeMockCtx(undefined, { codeMode: false }), "/tmp/acp-test-dir", undefined, {
+      createProc: proc,
+    })
+    const lm = bridge.createLanguageModel(model)
+    const res = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": kind },
+    } as any)
+    // A primary turn emits an error part; an ephemeral request errors its stream instead.
+    let parts: any[] = []
+    let streamError: any
+    try {
+      parts = await readAllParts(res.stream)
+    } catch (e) {
+      streamError = e
+    }
+    const err = (parts.find((p) => p.type === "error") as any)?.error ?? streamError
+    const text = parts
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("")
+    return { bridge, parts, err, text }
+  }
+
+  async function expectQuotaError(
+    sid: string,
+    chunks: BannerChunk[],
+    statedMs: number,
+    keptText = "",
+    model = "gemini-4-neon",
+    pool = "gemini",
+  ) {
+    const before = Date.now()
+    const { bridge, parts, err, text } = await runBannerTurn(sid, bannerProc(chunks), model)
+    expect(err?.name).toBe("AntigravityQuotaError")
+    expect(err?.code).toBe("quota_cooldown")
+    expect(err?.retryAfterMs).toBeGreaterThan(statedMs - 1000)
+    expect(err?.retryAfterMs).toBeLessThanOrEqual(statedMs)
+    expect(err?.message).toContain(`(${pool} pool; account quota)`)
+    expect(err?.message).toMatch(MODEL_FALLBACK_LIMIT)
+    const at = Date.parse(RESETS_AT_ISO.exec(err?.message)?.[1] ?? "")
+    expect(at).toBeGreaterThanOrEqual(before + statedMs)
+    expect(at).toBeLessThanOrEqual(Date.now() + statedMs)
+    expect(text).toBe(keptText)
+    expect(parts.some((p) => p.type === "finish")).toBe(false)
+    await bridge.disposeAll()
+  }
+
+  test("text, then a quota banner in its own chunk, ends with the quota error and keeps the text", async () => {
+    await expectQuotaError(
+      "ses-banner-after-text",
+      ["Working on it.\n", "⚠ Individual quota reached. Resets in 5h."],
+      5 * 3_600_000,
+      "Working on it.\n",
+    )
+  })
+
+  test("text and a quota banner in one chunk, split by a newline, end with the quota error and keep the text", async () => {
+    await expectQuotaError(
+      "ses-banner-same-chunk",
+      ["Working on it.\n⚠ Individual quota reached. Resets in 5h.\n"],
+      5 * 3_600_000,
+      "Working on it.\n",
+    )
+  })
+
+  // A model often ends a real answer with a ⚠ line. Only a quota banner may end a reply as an error; any other
+  // notice must be the whole reply, with no reasoning or tool call, ending in end_turn.
+  async function expectOrdinaryReply(
+    sid: string,
+    chunks: BannerChunk[],
+    stopReason = "end_turn",
+    kind = "primary",
+  ) {
+    const { bridge, parts, err, text } = await runBannerTurn(sid, bannerProc(chunks, stopReason), "gemini-4-neon", kind)
+    expect(err).toBeUndefined()
+    expect(text).toBe(chunks.filter((c): c is string => typeof c === "string").join(""))
+    expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe(stopReason)
+    expect(bridge.getState(sid).cooldownUntil).toBeNull()
+    await bridge.disposeAll()
+  }
+
+  test("text, then a ⚠ warning line, is an ordinary answer", async () => {
+    for (const kind of ["primary", "compaction"]) {
+      await expectOrdinaryReply("ses-warn-after-text", ["Fix applied.\n\n⚠️ **Warning:** this deletes your data."], "end_turn", kind)
+      await expectOrdinaryReply("ses-notice-after-text", ["Checking the logs now.\n", "⚠ Rate limit exceeded. Try again later."], "end_turn", kind)
+    }
+  })
+
+  test("a whole reply that is one ⚠️ emoji warning is an ordinary answer", async () => {
+    for (const kind of ["primary", "compaction"]) {
+      await expectOrdinaryReply("ses-warn-whole", ["⚠️ Careful: this command deletes your data."], "end_turn", kind)
+    }
+  })
+
+  test("reasoning, then a ⚠ line, is an ordinary answer", async () => {
+    for (const kind of ["primary", "compaction"]) {
+      await expectOrdinaryReply("ses-warn-after-thought", [{ thought: "Check the tests." }, "⚠️ Heads up: tests skipped."], "end_turn", kind)
+      await expectOrdinaryReply("ses-notice-after-thought", [{ thought: "Check the tests." }, "⚠ Rate limit exceeded."], "end_turn", kind)
+    }
+  })
+
+  test("a ⚠ line that opens with the quota words but is prose is an ordinary answer", async () => {
+    await expectOrdinaryReply("ses-warn-quota-words", ["⚠ Individual quota reached is what agy prints."])
+  })
+
+  test("a reply cut off by max_tokens at a ⚠ line is kept as a length stop", async () => {
+    for (const kind of ["primary", "compaction"]) {
+      await expectOrdinaryReply("ses-warn-max-tokens", ["⚠ Next step will"], "max_tokens", kind)
+    }
+  })
+
+  test("an empty end_turn is a plain error with no cooldown", async () => {
+    for (const kind of ["primary", "compaction"]) {
+      const { bridge, parts, err } = await runBannerTurn("ses-empty-turn", bannerProc([], "end_turn"), "gemini-4-neon", kind)
+      expect(err?.message).toContain("agy ended the turn with no reply")
+      expect(err?.name).not.toBe("AntigravityQuotaError")
+      expect(err?.message).not.toMatch(MODEL_FALLBACK_LIMIT)
+      expect(parts.some((p) => p.type === "finish")).toBe(false)
+      expect(bridge.getState("ses-empty-turn").cooldownUntil).toBeNull()
+      await bridge.disposeAll()
+    }
+  })
+
+  test("an abort keeps a line held as a possible notice", async () => {
+    let delivered = false
+    let finishPrompt: ((r: any) => void) | undefined
+    const proc = (opts: any) =>
+      ({
+        isClosed: false,
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "acp-abort-held" }),
+        resumeSession: async (p: any) => ({ sessionId: p.sessionId }),
+        setModel: async () => {},
+        setMode: async () => {},
+        setConfigOption: async () => {},
+        closeSession: async () => {},
+        notifyCancel: () => {},
+        cancel: async () => finishPrompt?.({ stopReason: "cancelled" }),
+        prompt: (sid: string) =>
+          new Promise((resolve) => {
+            finishPrompt = resolve
+            opts.onUpdate?.(sid, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Working on it.\n⚠ Rate limit exceeded." },
+            })
+            delivered = true
+          }),
+        dispose: async () => {},
+      }) as any
+    const bridge = new SessionBridgeManager(makeMockCtx(undefined, { codeMode: false }), "/tmp/acp-test-dir", undefined, {
+      createProc: proc,
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const res = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      headers: { "x-opencode-session-id": "ses-abort-held", "x-opencode-request-kind": "primary" },
+    } as any)
+    const reading = readAllParts(res.stream)
+    await waitFor(() => delivered)
+    await bridge.handleInterrupt("ses-abort-held", "Aborted")
+    const parts = await reading
+    const text = parts
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("")
+    expect(text).toBe("Working on it.\n⚠ Rate limit exceeded.")
+    expect((parts.find((p) => p.type === "error") as any)?.error?.message).toBe("Aborted")
+    await bridge.disposeAll()
+  })
+
+  test("a banner line followed by reasoning or by more text is ordinary text", async () => {
+    for (const chunks of [
+      ["Working on it.\n⚠ Individual quota reached. Resets in 5h.", { thought: "Retry the read." }],
+      ["Working on it.\n", "⚠ Individual quota reached. Resets in 5h.\n", "Done anyway."],
+    ]) {
+      const { bridge, parts, err, text } = await runBannerTurn("ses-banner-then-more", bannerProc(chunks))
+      expect(err).toBeUndefined()
+      expect(text).toBe(chunks.filter((c): c is string => typeof c === "string").join(""))
+      expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("end_turn")
+      expect(bridge.getState("ses-banner-then-more").cooldownUntil).toBeNull()
+      await bridge.disposeAll()
+    }
+  })
+
+  test("a quota banner split across two chunks is still the typed quota error", async () => {
+    await expectQuotaError(
+      "ses-banner-split",
+      ["\n⚠ Individual quota", " reached. Please upgrade your subscription. Resets in 118h6m9s.\n"],
+      ((118 * 60 + 6) * 60 + 9) * 1000,
+    )
+  })
+
+  test("a quota banner with the emoji form ⚠️ (U+FE0F) is the typed quota error", async () => {
+    await expectQuotaError("ses-banner-fe0f", ["⚠️ Individual quota reached. Resets in 2h."], 2 * 3_600_000)
+  })
+
+  test("a quota banner without ⚠ is the typed quota error", async () => {
+    await expectQuotaError(
+      "ses-banner-no-sign",
+      ["Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h."],
+      3 * 3_600_000,
+    )
+  })
+
+  test("a lowercase quota banner with doubled spaces is the typed quota error", async () => {
+    await expectQuotaError("ses-banner-case", ["⚠  individual quota  reached.  Resets in 4h."], 4 * 3_600_000)
+  })
+
+  test("whitespace and a quota banner in one chunk are the typed quota error", async () => {
+    await expectQuotaError("ses-banner-ws", [" \n\t\n⚠ Individual quota reached. Resets in 5h.\n"], 5 * 3_600_000)
+  })
+
+  test("a banner-looking opening followed by more prose is ordinary text, kept whole", async () => {
+    const chunks = ["⚠ Individual quota reached. Resets in 1h.", "\nThat line is what agy printed yesterday; the fix is merged."]
+    const { bridge, parts, err, text } = await runBannerTurn("ses-banner-then-prose", bannerProc(chunks))
+    expect(err).toBeUndefined()
+    expect(text).toBe(chunks.join(""))
+    expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("end_turn")
+    expect(bridge.getState("ses-banner-then-prose").cooldownUntil).toBeNull()
+    await bridge.disposeAll()
+  })
+
+  test("a prose line that starts with the banner words is ordinary text, even when split", async () => {
+    for (const chunks of [
+      ["Individual quota reached is what agy prints when an account runs out."],
+      ["Individual quota reached", " is what agy prints when an account runs out."],
+    ]) {
+      const { bridge, parts, err, text } = await runBannerTurn("ses-banner-words", bannerProc(chunks))
+      expect(err).toBeUndefined()
+      expect(text).toBe(chunks.join(""))
+      expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("end_turn")
+      await bridge.disposeAll()
+    }
+  })
+
+  test("quota reset formats: decimals, days, ms, no final period, Resets at, and unreadable", () => {
+    const now = Date.parse("2026-12-16T12:00:00.000Z")
+    expect(quotaBannerResetMs("⚠ Individual quota reached. Resets in 9.5s.", now)).toBe(9_500)
+    expect(quotaBannerResetMs("⚠ Individual quota reached. Resets in 2d3h.", now)).toBe((2 * 24 + 3) * 3_600_000)
+    expect(quotaBannerResetMs("⚠ Individual quota reached. Resets in 750ms.", now)).toBe(750)
+    expect(quotaBannerResetMs("⚠ Individual quota reached. Resets in 118h6m9s", now)).toBe(((118 * 60 + 6) * 60 + 9) * 1000)
+    expect(quotaBannerResetMs("⚠ Individual quota reached. Resets at 2026-12-21T04:00:00Z.", now)).toBe(
+      Date.parse("2026-12-21T04:00:00Z") - now,
+    )
+    expect(quotaBannerResetMs("⚠ Individual quota reached. Resets at Monday-ish.", now)).toBeUndefined()
+    expect(quotaBannerResetMs("⚠ Individual quota reached. Resets at 2026-12-01T00:00:00Z.", now)).toBeUndefined()
+  })
+
+  test("a quota banner without a readable reset falls back to the 60s cooldown", async () => {
+    const { bridge, err } = await runBannerTurn(
+      "ses-banner-no-reset",
+      bannerProc(["⚠ Individual quota reached. Resets at Monday-ish."]),
+    )
+    expect(err?.name).toBe("AntigravityQuotaError")
+    expect(err?.message).toContain("(gemini pool; cooldown 60s)")
+    expect(err?.message).not.toMatch(RESETS_AT_ISO)
+    expect(err?.retryAfterMs).toBeLessThanOrEqual(60_000)
+    await bridge.disposeAll()
+  })
+
+  test("any other whole-reply ⚠ notice ends as a cooldown error model-fallback fails over on", async () => {
+    for (const notice of [
+      "⚠ Rate limit exceeded. Try again in a few minutes.",
+      "\n⚠ Your sign-in has expired. Run agy login to continue.\n",
+      "⚠ The model is overloaded right now.",
+    ]) {
+      const { bridge, parts, err, text } = await runBannerTurn("ses-notice", bannerProc([notice]))
+      expect(err?.name).toBe("AntigravityQuotaError")
+      expect(err?.code).toBe("circuit_open")
+      expect(err?.message).toMatch(MODEL_FALLBACK_LIMIT)
+      expect(err?.message).toContain(notice.trim())
+      expect(err?.retryAfterMs).toBeLessThanOrEqual(60_000)
+      expect(text).toBe("")
+      expect(parts.some((p) => p.type === "finish")).toBe(false)
+      expect(bridge.getState("ses-notice").cooldownUntil).toBeGreaterThan(Date.now())
+      await bridge.disposeAll()
+    }
+  })
+
+  test("an empty refusal is an error, not a clean turn; a refusal with a reply stays a turn", async () => {
+    const empty = await runBannerTurn("ses-refusal-empty", bannerProc([], "refusal"))
+    expect(empty.err?.message).toContain('stopReason "refusal"')
+    expect(empty.parts.some((p) => p.type === "finish")).toBe(false)
+    await empty.bridge.disposeAll()
+
+    const replied = await runBannerTurn("ses-refusal-text", bannerProc(["I can't help with that."], "refusal"))
+    expect(replied.err).toBeUndefined()
+    expect(replied.text).toBe("I can't help with that.")
+    expect(replied.parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("refusal")
+    await replied.bridge.disposeAll()
+  })
+
+  test("an ephemeral request answered only by a quota banner fails with the typed quota error", async () => {
+    const { bridge, err } = await runBannerTurn("ses-banner-ephemeral", bannerProc([QUOTA_BANNER]), "gemini-4-neon", "compaction")
+    expect(err?.name).toBe("AntigravityQuotaError")
+    expect(err?.message).toContain("(gemini pool; account quota)")
+    expect(err?.retryAfterMs).toBeGreaterThan(118 * 3_600_000)
+    await bridge.disposeAll()
+  })
+
+  test("the pool cooldown after a quota banner keeps reporting the stated reset", async () => {
+    const stated = 5 * 3_600_000
+    const bridge = new SessionBridgeManager(makeMockCtx(undefined, { codeMode: false }), "/tmp/acp-test-dir", undefined, {
+      createProc: bannerProc(["⚠ Individual quota reached. Resets in 5h."]),
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const turn = async (sid: string) => {
+      const res = await lm.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+        headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary" },
+      } as any)
+      return (await readAllParts(res.stream)).find((p) => p.type === "error")?.error as any
+    }
+    const first = await turn("ses-cooldown-a")
+    const firstAt = RESETS_AT_ISO.exec(first?.message)?.[1]
+    expect(firstAt).toBeDefined()
+    // Another session on the same pool is refused by the local breaker; its error must not shorten the block.
+    const second = await turn("ses-cooldown-b")
+    expect(second?.code).toBe("circuit_open")
+    expect(second?.message).toMatch(MODEL_FALLBACK_LIMIT)
+    expect(RESETS_AT_ISO.exec(second?.message)?.[1]).toBe(firstAt)
+    expect(second?.retryAfterMs).toBeGreaterThan(stated - 5_000)
+    await bridge.disposeAll()
+  })
+
+  test("a JSON-RPC quota error reuses the stated reset", async () => {
+    const rpcError = new Error("API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 2h")
+    for (const kind of ["primary", "compaction"]) {
+      const { bridge, err } = await runBannerTurn("ses-rpc-quota", bannerProc([], "end_turn", rpcError), "gemini-4-neon", kind)
+      expect(err?.name).toBe("AntigravityQuotaError")
+      expect(err?.code).toBe("quota_cooldown")
+      expect(err?.message).toContain("(gemini pool; account quota)")
+      expect(err?.message).toMatch(RESETS_AT_ISO)
+      expect(err?.retryAfterMs).toBeGreaterThan(2 * 3_600_000 - 5_000)
+      await bridge.disposeAll()
+    }
+  })
+
+  // agy 1.5.x prints this when the Claude/GPT pool inside agy is spent (live, 2026-12-18).
+  const THIRD_PARTY_BANNER =
+    "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 144h18m10s."
+  const THIRD_PARTY_RESET_MS = ((144 * 60 + 18) * 60 + 10) * 1000
+  const TOOL_CALL: BannerChunk = {
+    update: {
+      sessionUpdate: "tool_call",
+      toolCallId: "run-1",
+      name: "run_command",
+      kind: "execute",
+      status: "completed",
+      title: "List files",
+      rawInput: { CommandLine: "ls" },
+    },
+  }
+
+  test("the live Third-party banner matches the quota patterns and states its reset", () => {
+    expect(QUOTA_BANNER_PATTERN.test(THIRD_PARTY_BANNER)).toBe(true)
+    expect(QUOTA_BANNER_PATTERN.test(`\n${THIRD_PARTY_BANNER}\n`)).toBe(true)
+    expect(quotaBannerResetMs(THIRD_PARTY_BANNER)).toBe(THIRD_PARTY_RESET_MS)
+    expect(API_ERROR_ABORT_PATTERN.test("RPC failed: Third-party quota reached. Resets in 2h")).toBe(true)
+    expect(QUOTA_BANNER_PATTERN.test("⚠ Third-party quota reached is what agy prints for Claude.")).toBe(false)
+    expect(AGY_NOTICE_PATTERN.test(THIRD_PARTY_BANNER)).toBe(false)
+    expect(mayBecomeAgyNotice("Third-party quo")).toBe(true)
+    expect(mayBecomeAgyNotice("Third-party quota reached. Resets in 1h.")).toBe(true)
+  })
+
+  test("the live Third-party banner as the whole reply is the typed quota error with its stated reset", async () => {
+    await expectQuotaError("ses-3p-whole", [THIRD_PARTY_BANNER], THIRD_PARTY_RESET_MS)
+    await expectQuotaError("ses-3p-whole-nl", [`\n${THIRD_PARTY_BANNER}\n`], THIRD_PARTY_RESET_MS)
+  })
+
+  test("a Third-party banner trips the current model's pool", async () => {
+    await expectQuotaError("ses-3p-claude", [THIRD_PARTY_BANNER], THIRD_PARTY_RESET_MS, "", "claude-sonnet-4-6", "claude-gpt")
+  })
+
+  test("a Third-party banner after text, reasoning or a tool call in the same turn is still the quota error", async () => {
+    await expectQuotaError("ses-3p-after-text", ["Working on it.\n", THIRD_PARTY_BANNER], THIRD_PARTY_RESET_MS, "Working on it.\n")
+    await expectQuotaError(
+      "ses-3p-same-chunk",
+      [`Working on it.\n${THIRD_PARTY_BANNER}\n`],
+      THIRD_PARTY_RESET_MS,
+      "Working on it.\n",
+    )
+    await expectQuotaError("ses-3p-after-thought", [{ thought: "Read the file." }, THIRD_PARTY_BANNER], THIRD_PARTY_RESET_MS)
+    await expectQuotaError(
+      "ses-3p-after-tool",
+      ["Checking.\n", TOOL_CALL, `\n${THIRD_PARTY_BANNER}\n`],
+      THIRD_PARTY_RESET_MS,
+      "Checking.\n",
+    )
+  })
+
+  test("a Third-party banner split across chunks is still the quota error", async () => {
+    await expectQuotaError("ses-3p-split", ["\n⚠ Third-party quota", THIRD_PARTY_BANNER.slice("⚠ Third-party quota".length)], THIRD_PARTY_RESET_MS)
+    await expectQuotaError("ses-3p-split-unsigned", ["Third-party quo", "ta reached. Resets in 2h."], 2 * 3_600_000)
+  })
+
+  test("an ephemeral request answered only by the Third-party banner fails with the typed quota error", async () => {
+    for (const kind of ["compaction", "generate"]) {
+      const { bridge, err } = await runBannerTurn("ses-3p-ephemeral", bannerProc([THIRD_PARTY_BANNER]), "gemini-4-neon", kind)
+      expect(err?.name).toBe("AntigravityQuotaError")
+      expect(err?.code).toBe("quota_cooldown")
+      expect(err?.message).toContain("(gemini pool; account quota)")
+      expect(err?.message).toMatch(RESETS_AT_ISO)
+      expect(err?.retryAfterMs).toBeGreaterThan(THIRD_PARTY_RESET_MS - 5_000)
+      await bridge.disposeAll()
+    }
+  })
+
+  test("a JSON-RPC Third-party quota error reuses the stated reset", async () => {
+    const rpcError = new Error("API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Resets in 3h")
+    const { bridge, err } = await runBannerTurn("ses-3p-rpc", bannerProc([], "end_turn", rpcError))
+    expect(err?.name).toBe("AntigravityQuotaError")
+    expect(err?.message).toMatch(RESETS_AT_ISO)
+    expect(err?.retryAfterMs).toBeGreaterThan(3 * 3_600_000 - 5_000)
+    await bridge.disposeAll()
+  })
+
+  test("a trailing quota banner without ⚠ after other text is prose", async () => {
+    for (const kind of ["primary", "compaction", "generate"]) {
+      await expectOrdinaryReply("ses-unsigned-trailing", ["Working on it.\nIndividual quota reached. Resets in 1h."], "end_turn", kind)
+      await expectOrdinaryReply("ses-unsigned-trailing-3p", ["Summary:\n", "Third-party quota reached. Resets in 1h."], "end_turn", kind)
+    }
+  })
+
+  test("a quota banner without ⚠ after a tool call is prose, even as the whole text", async () => {
+    await expectOrdinaryReply("ses-unsigned-after-tool", [TOOL_CALL, "Individual quota reached. Resets in 1h."])
+    await expectOrdinaryReply("ses-unsigned-after-tool-text", ["Ran it.\n", TOOL_CALL, "\nIndividual quota reached. Resets in 1h."])
+  })
+
+  test("a quota banner with ⚠ after a tool call is still the quota error", async () => {
+    await expectQuotaError("ses-signed-after-tool", [TOOL_CALL, "⚠ Individual quota reached. Resets in 1h."], 3_600_000)
+  })
+
+  test("a whole reply that is one bare-⚠ line of the model's own is an ordinary answer", async () => {
+    for (const kind of ["primary", "compaction", "generate"]) {
+      for (const line of ["⚠ Goal not met: tests still fail.", "⚠ Careful: this deletes the branch."]) {
+        await expectOrdinaryReply("ses-bare-warning", [line], "end_turn", kind)
+      }
+    }
+  })
+
+  test("only lines that name an agy service condition are generic notices", () => {
+    for (const notice of [
+      "⚠ Rate limit exceeded.",
+      "⚠ rate-limited, retrying",
+      "⚠ Daily limit reached.",
+      "⚠ The model is overloaded right now.",
+      "⚠ Please sign in again.",
+      "⚠ You are not signed in.",
+      "⚠ Failed to authenticate with Google.",
+      "⚠ Something went wrong. Try again later.",
+      "⚠ Service unavailable.",
+      "⚠ Resource has been exhausted (e.g. check quota).",
+      "⚠ RESOURCE_EXHAUSTED",
+    ]) {
+      expect(AGY_NOTICE_PATTERN.test(notice)).toBe(true)
+    }
+    for (const prose of [
+      "⚠ Goal not met: tests still fail.",
+      "⚠ Careful: this deletes the branch.",
+      "⚠ The design includes a signing step.",
+      "⚠ Quotation marks are unbalanced in the config.",
+      "⚠️ Rate limit exceeded.",
+    ]) {
+      expect(AGY_NOTICE_PATTERN.test(prose)).toBe(false)
+    }
+  })
+
+  test("generate requests never take the generic-notice path", async () => {
+    await expectOrdinaryReply("ses-generate-notice", ["⚠ Rate limit exceeded. Try again in a few minutes."], "end_turn", "generate")
+    // The same notice on a compaction request still fails over.
+    const { bridge, err } = await runBannerTurn(
+      "ses-compaction-notice",
+      bannerProc(["⚠ Rate limit exceeded. Try again in a few minutes."]),
+      "gemini-4-neon",
+      "compaction",
+    )
+    expect(err?.code).toBe("circuit_open")
     await bridge.disposeAll()
   })
 
@@ -4787,6 +5430,64 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
           }
           yield* retryHooks[0](otherEvent)
           expect(otherEvent.decision).toEqual({ retry: true, delay: 1000 })
+        }),
+      ),
+    )
+  })
+
+  test("plugin retry hook keeps a fallback's retry once the session left Antigravity, and vetoes otherwise", async () => {
+    // OpenCode runs every retry hook on one decision and the last writer wins. A fallback plugin that loads
+    // first switches the session to another provider and sets retry: true; this hook must not cancel that.
+    const retryHooks: Array<(input: any) => any> = []
+    let selected: any = { providerID: "claude-agent", id: "opus" }
+    let failGet = false
+    const ctx = {
+      ...makeMockCtx(),
+      provider: { transform: () => Effect.void, reload: () => Effect.void },
+      aisdk: { hook: () => Effect.void },
+      rpc: { register: () => Effect.void },
+      event: { subscribe: () => Stream.empty },
+    } as any
+    ctx.session = {
+      ...(ctx.session ?? {}),
+      get: () => (failGet ? Effect.fail(new Error("not found")) : Effect.succeed({ model: selected })),
+      update: () => Effect.void,
+      hook: (name: string, cb: any, filter?: any) => {
+        if (name === "retry" && filter?.providerID === "antigravity-acp") retryHooks.push(cb)
+        return Effect.void
+      },
+    }
+    const quota = () => ({
+      sessionID: "ses-fallback",
+      model: { providerID: "antigravity-acp", id: "gemini-4-neon" },
+      error: { type: "provider.rate-limit", message: "Antigravity ACP quota limit reached (gemini pool; account quota)" },
+      decision: { retry: true, delay: 0 } as any,
+    })
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* plugin.effect(ctx)
+          expect(retryHooks.length).toBe(1)
+
+          const moved = quota()
+          yield* retryHooks[0](moved)
+          expect(moved.decision).toEqual({ retry: true, delay: 0 })
+
+          selected = { providerID: "antigravity-acp", id: "gemini-4-neon" }
+          const stillHere = quota()
+          yield* retryHooks[0](stillHere)
+          expect(stillHere.decision).toEqual({ retry: false })
+
+          failGet = true
+          const unknown = quota()
+          yield* retryHooks[0](unknown)
+          expect(unknown.decision).toEqual({ retry: false })
+
+          failGet = false
+          selected = { providerID: "claude-agent", id: "opus" }
+          const declined = { ...quota(), decision: { retry: false } }
+          yield* retryHooks[0](declined)
+          expect(declined.decision).toEqual({ retry: false })
         }),
       ),
     )
