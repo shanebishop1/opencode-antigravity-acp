@@ -1001,6 +1001,48 @@ describe("History sanitizer & cross-model context handoff", () => {
     expect(businessEnv.GOOGLE_APPLICATION_CREDENTIALS).toBeUndefined()
   })
 
+  test("a model-switch handoff keeps an agreed-items message that a 16k budget would drop", async () => {
+    // Seen in a real session: after a switch to Antigravity, the history replayed the goal message
+    // (4,377 chars) and a quota notice, but dropped the older agreed-items reply (11,675 chars),
+    // because all three did not fit in 16,000 chars. The model then said "Nothing was agreed in
+    // this chat". The newest user message is sent apart from the history budget.
+    const agreed = "Agreed Items: 1. ship the fix. " + "detail ".repeat(1660)
+    const goal = "A goal is now active. Finish the work agreed in this chat. " + "criteria ".repeat(480)
+    const notice = "Individual quota reached. " + "notice ".repeat(560)
+    const prompt = [
+      { role: "user", content: [{ type: "text", text: "Earlier request." }] },
+      { role: "assistant", content: [{ type: "text", text: agreed }] },
+      { role: "user", content: [{ type: "text", text: goal }] },
+      { role: "assistant", content: [{ type: "text", text: notice }] },
+      { role: "user", content: [{ type: "text", text: "The user resumed the goal. Take the next concrete step." }] },
+    ] as any
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir")
+    let captured: any[] | undefined
+    ;(bridge as any).ensureAcpSession = async (s: any) => ({
+      proc: {
+        setModel: async () => {},
+        setConfigOption: async () => {},
+        prompt: async (_sid: string, blocks: any[]) => {
+          captured = blocks
+          ;(bridge as any).handleAcpUpdate(s, AGY_REPLY)
+          return { stopReason: "end_turn" }
+        },
+      },
+      acpSessionId: "acp-switch",
+      freshSession: false,
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const res = await lm.doStream({ prompt, headers: { "x-opencode-session-id": "switch-sess" } } as any)
+    await readAllParts(res.stream)
+    await bridge.disposeAll()
+    expect(agreed.length).toBeGreaterThan(11_000)
+    expect(goal.length).toBeGreaterThan(4_000)
+    expect(agreed.length + goal.length + notice.length).toBeGreaterThan(16_000)
+    const handoff = captured!.find((b) => b.type === "text")?.text ?? ""
+    expect(handoff).toContain(TEXT_ONLY_HANDOFF_HEADER)
+    expect(handoff).toContain("Agreed Items: 1. ship the fix.")
+  })
+
   test("freshSession fallback sends a text handoff for prior ACP turns, thin for brand-new threads", async () => {
     // Even when all prior turns were ACP-marked (no model switch), a fresh
     // session/new after a failed resume owns no history — hand it off as text
