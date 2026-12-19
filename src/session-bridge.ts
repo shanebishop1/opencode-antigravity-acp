@@ -4391,7 +4391,10 @@ export class SessionBridgeManager {
           s.lastDeliveredUserTail?.acpSessionId === acpSessionId
             ? s.lastDeliveredUserTail.run
             : undefined
-        const handoffMaxChars = needsCompactionReset ? 96_000 : 16_000
+        // A handoff replays earlier turns to a fresh agy session, for example after a model switch.
+        // 16,000 chars dropped whole older replies, such as a list of agreed items, so the model
+        // lost what the user had agreed. Every handoff gets the room a post-compaction one has.
+        const handoffMaxChars = 96_000
         const promptBlocks =
           needsHandoff ||
           (needsCompactionReset && nonSystemTurnCount > 1) ||
