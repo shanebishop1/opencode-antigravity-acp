@@ -786,6 +786,19 @@ export const TEXT_ONLY_HANDOFF_HEADER =
 /** Appended when a single over-budget history line must be cut to fit. */
 const HANDOFF_TRUNCATION_MARKER = "\n... [truncated]"
 
+/**
+ * Share of the history budget the pinned checkpoint may keep when it would
+ * otherwise push the newest turns out. A checkpoint is trimmed (summary kept,
+ * newest recent-context kept) only as far as needed, and never below this.
+ */
+const CHECKPOINT_BUDGET_SHARE = 0.4
+
+/**
+ * Share of the history budget always left for lines newer than the pinned
+ * checkpoint (or all of their size, if smaller), whatever the checkpoint form.
+ */
+const NEWER_LINES_BUDGET_SHARE = 0.25
+
 function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
   const chunks: string[] = []
   for (const part of msg.content) {
@@ -796,7 +809,366 @@ function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
     // Deliberately dropped: file, image, tool-call, tool-result, reasoning,
     // and any other non-text parts (no tool/reasoning replay, no attachments).
   }
-  return chunks.join("\n").trim()
+  return escapeForgedLineStarts(chunks.join("\n").trim())
+}
+
+/** Header used instead of TEXT_ONLY_HANDOFF_HEADER when tool evidence is replayed. */
+export const TOOL_EVIDENCE_HANDOFF_HEADER =
+  'Historical conversation context (plain text only; not a new request; recorded tool calls and results appear as [Tool call] and [Tool result] lines, and each further line of their bodies starts with "| "; reasoning is not replayed):'
+
+/**
+ * A body line that starts like a real history line (`[Historical user]: …`,
+ * `[Tool result bash]: …`). Such a line start inside a body is escaped with a
+ * leading backslash, so text or tool output cannot forge a line that looks
+ * like a recorded turn, tool call or tool result.
+ */
+const FORGED_LINE_START = /^\s*\[(?:Historical|Tool) /
+
+function escapeForgedLineStart(line: string): string {
+  return FORGED_LINE_START.test(line) ? `\\${line}` : line
+}
+
+function escapeForgedLineStarts(text: string): string {
+  return text.split("\n").map(escapeForgedLineStart).join("\n")
+}
+
+/** Prefixes every line of a tool body after the first with "| ". */
+function indentToolBody(body: string): string {
+  return body.split("\n").join("\n| ")
+}
+
+const REDACTED = "[redacted]"
+
+/**
+ * Light redaction of credentials in tool input and output sent to the judge.
+ * Each match is replaced with "[redacted]"; for `key = value` pairs, URL
+ * passwords and `Bearer <token>` only the secret part is replaced.
+ *
+ * Every pattern runs in linear time on any input: a match can start only at a
+ * literal anchor (a token prefix, "Bearer", "://", a keyword) or at the start
+ * of a token run (the lookbehinds), each quantifier is a single character
+ * class that the next part of the pattern cannot also match, and the keyword
+ * prefix is bounded. Do not add nested or overlapping quantifiers here.
+ */
+const SECRET_PATTERNS: readonly [RegExp, string][] = [
+  [/(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}/g, REDACTED],
+  [/(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{20,}/g, REDACTED],
+  [/(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}/g, REDACTED],
+  [/(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}/g, REDACTED],
+  [/(?<![A-Za-z0-9_-])xox[abprs]-[A-Za-z0-9-]{10,}/g, REDACTED],
+  [/(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])/g, REDACTED],
+  // JWT: three base64url segments, the first a JSON header ("eyJ").
+  [/(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}/g, REDACTED],
+  // At least 16 token characters, so prose such as "Bearer authentication" is kept.
+  [/(\bBearer[ \t]{1,16})[A-Za-z0-9._~+/=-]{16,}/gi, `$1${REDACTED}`],
+  // scheme://user:pass@ keeps the user.
+  [/(:\/\/[^\s:/@]{1,256}:)[^\s/@]{1,256}@/g, `$1${REDACTED}@`],
+  // key = value, key: value, "key": "value". A TypeScript annotation such as
+  // `token: string` is not a value.
+  [
+    /\b([A-Za-z0-9_]{0,63}?(?:password|passwd|token|secret|api[_-]?key|access[_-]?key)\b\\?["']?[ \t]{0,16}[:=][ \t]{0,16}\\?["']?)(?!\[redacted\]|(?:string|number|boolean|bigint|symbol|any|unknown|never|void|object|null|undefined)\b)[^\s,;)"'}\]\\]+/gi,
+    `$1${REDACTED}`,
+  ],
+]
+
+const PEM_MARKER = /-----(BEGIN|END) [A-Z0-9 ]{0,40}PRIVATE KEY-----/g
+const PEM_END = /-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----/
+/** Most key body lines removed after a BEGIN line with no END line nearby. */
+const PEM_MAX_BODY_LINES = 100
+
+/** A line that looks like part of a PEM key body: base64, padding, or an encryption header. */
+function isPemBodyLine(line: string): boolean {
+  const t = line.trim()
+  return (
+    t === "" ||
+    /^[A-Za-z0-9+/=]{16,}$/.test(t) ||
+    /^[A-Za-z0-9+/]{1,15}={1,2}$/.test(t) ||
+    /^(?:Proc-Type|DEK-Info):/.test(t)
+  )
+}
+
+/**
+ * Replaces private-key blocks with "[redacted]", one line at a time.
+ * - A BEGIN marker is redacted through the next END marker only when that END
+ *   is on the same line, or within PEM_MAX_BODY_LINES lines and every line
+ *   between them, and the text before END on its line, looks like key body.
+ *   A log that merely names both markers keeps the lines between them.
+ * - Otherwise BEGIN is a lone marker: the rest of its line and the key-body
+ *   lines after it are removed (at most PEM_MAX_BODY_LINES), so later output
+ *   such as "exit code 0" stays.
+ * - An END marker whose BEGIN was cut away takes the key-body lines before it;
+ *   other text before it on its line is kept.
+ */
+function redactPrivateKeys(text: string): string {
+  if (!text.includes("PRIVATE KEY-----")) return text
+  const lines = text.split("\n")
+  const endLines: number[] = []
+  // Whether the text before the first END marker on an END line looks like key body.
+  const endPrefixIsBody = new Map<number, boolean>()
+  // nonBodyBefore[k]: how many of lines[0..k-1] do not look like key body.
+  const nonBodyBefore = new Array<number>(lines.length + 1)
+  nonBodyBefore[0] = 0
+  lines.forEach((line, i) => {
+    const end = line.includes("PRIVATE KEY-----") ? PEM_END.exec(line) : null
+    if (end) {
+      endLines.push(i)
+      endPrefixIsBody.set(i, isPemBodyLine(line.slice(0, end.index)))
+    }
+    nonBodyBefore[i + 1] = nonBodyBefore[i] + (isPemBodyLine(line) ? 0 : 1)
+  })
+  let endPtr = 0
+  const out: string[] = []
+  let mode: "none" | "toEnd" | "body" = "none"
+  let bodyLines = 0
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    if (mode === "body") {
+      if (bodyLines < PEM_MAX_BODY_LINES && isPemBodyLine(line)) {
+        bodyLines++
+        continue
+      }
+      mode = "none"
+    }
+    if (!line.includes("PRIVATE KEY-----")) {
+      if (mode === "none") out.push(line)
+      continue
+    }
+    const startedInBlock = mode === "toEnd"
+    let kept = ""
+    let cursor = 0
+    const markers = [...line.matchAll(PEM_MARKER)]
+    let lastEndAt = -1
+    for (const m of markers) if (m[1] === "END") lastEndAt = m.index ?? 0
+    for (const m of markers) {
+      const at = m.index ?? 0
+      if (m[1] === "BEGIN" && mode === "none") {
+        kept += line.slice(cursor, at) + REDACTED
+        cursor = at + m[0].length
+        if (lastEndAt > at) {
+          // An END later on this line closes the block.
+          mode = "toEnd"
+          continue
+        }
+        while (endPtr < endLines.length && endLines[endPtr] <= i) endPtr++
+        const nextEnd = endLines[endPtr]
+        const spanIsKeyBody =
+          nextEnd !== undefined &&
+          nextEnd - i <= PEM_MAX_BODY_LINES &&
+          nonBodyBefore[nextEnd] - nonBodyBefore[i + 1] === 0 &&
+          endPrefixIsBody.get(nextEnd) === true
+        mode = spanIsKeyBody ? "toEnd" : "body"
+        bodyLines = 0
+        if (mode === "body") break
+      } else if (m[1] === "END" && mode === "toEnd") {
+        cursor = at + m[0].length
+        mode = "none"
+      } else if (m[1] === "END" && mode === "none") {
+        // The BEGIN line was cut away: drop the key body before this END line.
+        if (kept === "" && cursor === 0) {
+          let popped = 0
+          while (popped < PEM_MAX_BODY_LINES && out.length > 0 && out[out.length - 1].trim() !== "" && isPemBodyLine(out[out.length - 1])) {
+            out.pop()
+            popped++
+          }
+        }
+        const before = line.slice(cursor, at)
+        kept += (isPemBodyLine(before) ? "" : before) + REDACTED
+        cursor = at + m[0].length
+      }
+    }
+    if (mode === "none") kept += line.slice(cursor)
+    if (kept !== "" || !startedInBlock) out.push(kept)
+  }
+  return out.join("\n")
+}
+
+/** Redacts credentials in tool input or output sent to the judge. Linear time on any input. */
+export function redactSecrets(text: string): string {
+  let out = redactPrivateKeys(text)
+  for (const [pattern, replacement] of SECRET_PATTERNS) out = out.replace(pattern, replacement)
+  return out
+}
+
+/**
+ * Context kept around each cut before redaction, so a secret that crosses the
+ * final cut point is still seen whole and redacted, not left as a fragment.
+ */
+const REDACTION_CONTEXT_CHARS = 1_024
+
+/** Longest tool-call input kept in a `[Tool call]` line. */
+const TOOL_CALL_INPUT_MAX_CHARS = 600
+/** Longest output kept in a `[Tool result]` line; the head and the tail are kept. */
+const TOOL_RESULT_OUTPUT_MAX_CHARS = 4_000
+/**
+ * Share of a cut turn or tool result kept from the head; the tail gets the
+ * rest, because it usually holds the outcome (done, tests pass, exit codes).
+ */
+const CUT_HEAD_SHARE = 0.3
+
+function stringifyForHistory(value: unknown): string {
+  if (typeof value === "string") return value
+  if (value === undefined) return ""
+  try {
+    return JSON.stringify(value) ?? ""
+  } catch {
+    return String(value)
+  }
+}
+
+/** Renders an AI SDK V3 tool-result output as text; attachments become short placeholders. */
+function toolResultOutputText(output: unknown): { text: string; isError: boolean } {
+  if (typeof output === "string") return { text: output, isError: false }
+  if (!output || typeof output !== "object") return { text: "", isError: false }
+  const out = output as { type?: unknown; value?: unknown; reason?: unknown }
+  switch (out.type) {
+    case "text":
+      return { text: stringifyForHistory(out.value), isError: false }
+    case "error-text":
+      return { text: stringifyForHistory(out.value), isError: true }
+    case "json":
+      return { text: stringifyForHistory(out.value), isError: false }
+    case "error-json":
+      return { text: stringifyForHistory(out.value), isError: true }
+    case "execution-denied":
+      return {
+        text: typeof out.reason === "string" && out.reason ? `execution denied: ${out.reason}` : "execution denied",
+        isError: true,
+      }
+    case "content": {
+      const items = Array.isArray(out.value) ? out.value : []
+      const chunks: string[] = []
+      for (const item of items) {
+        if (!item || typeof item !== "object") continue
+        if ((item as any).type === "text" && typeof (item as any).text === "string") {
+          chunks.push((item as any).text)
+        } else if (typeof (item as any).type === "string") {
+          // Never replay attachment data (base64, URLs, file ids) as text.
+          chunks.push(`[${(item as any).type} omitted]`)
+        }
+      }
+      return { text: chunks.join("\n"), isError: false }
+    }
+    default:
+      return { text: "", isError: false }
+  }
+}
+
+/** Characters that can belong to a token (base64, base64url, JWT, hex, key=value). */
+const TOKEN_CHAR = /[A-Za-z0-9_\-.+/=]/
+
+function isTokenChar(c: string | undefined): boolean {
+  return c !== undefined && TOKEN_CHAR.test(c)
+}
+
+/**
+ * Where a kept head that would end at `end` must end so it does not split a
+ * run of token characters: a token longer than the redaction context is never
+ * recognised whole near a cut, so its partial run is dropped. The scan stays
+ * inside the kept head, so it is bounded by its length.
+ */
+function headEndOutsideTokenRun(text: string, end: number): number {
+  if (end <= 0 || end >= text.length) return end
+  if (!isTokenChar(text[end - 1]) || !isTokenChar(text[end])) return end
+  let start = end
+  while (start > 0 && isTokenChar(text[start - 1])) start--
+  return start
+}
+
+/** Like headEndOutsideTokenRun, for where a kept tail starts. */
+function tailStartOutsideTokenRun(text: string, start: number): number {
+  if (start <= 0 || start >= text.length) return start
+  if (!isTokenChar(text[start - 1]) || !isTokenChar(text[start])) return start
+  let end = start
+  while (end < text.length && isTokenChar(text[end])) end++
+  return end
+}
+
+/**
+ * Redacts the first `keepChars` of text. Only `keepChars` plus
+ * REDACTION_CONTEXT_CHARS are read, so the cost does not grow with the text.
+ * When redaction shortens that window, less is kept, so the kept part never
+ * reaches the cut edge of the window, where a secret may be cut in half, and
+ * the kept part never ends inside a run of token characters.
+ */
+function redactHead(text: string, keepChars: number): string {
+  const window = text.slice(0, keepChars + REDACTION_CONTEXT_CHARS)
+  const redacted = redactSecrets(window)
+  const cut = text.length > window.length
+  const end = cut ? Math.min(keepChars, Math.max(0, redacted.length - REDACTION_CONTEXT_CHARS)) : keepChars
+  return redacted.slice(0, headEndOutsideTokenRun(redacted, end))
+}
+
+/** Like redactHead, for the last `keepChars` of text. */
+function redactTail(text: string, keepChars: number): string {
+  const windowStart = Math.max(0, text.length - keepChars - REDACTION_CONTEXT_CHARS)
+  const redacted = redactSecrets(text.slice(windowStart))
+  const minStart = windowStart > 0 ? REDACTION_CONTEXT_CHARS : 0
+  const start = Math.max(minStart, redacted.length - keepChars)
+  return redacted.slice(tailStartOutsideTokenRun(redacted, start))
+}
+
+/**
+ * Cuts text to about `maxChars` (a short head and a longer tail), redacting
+ * only what is kept. Redaction can make the result a few characters longer
+ * than `maxChars`; the line budget allows for it.
+ */
+function cutAndRedact(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return redactSecrets(text)
+  const headChars = Math.floor(maxChars * CUT_HEAD_SHARE)
+  const tailChars = maxChars - headChars
+  const marker = `\n... [${text.length - maxChars} chars truncated] ...\n`
+  return `${redactHead(text, headChars)}${marker}${redactTail(text, tailChars)}`
+}
+
+function toolCallLine(part: any): string {
+  const name = typeof part.toolName === "string" && part.toolName ? part.toolName : "unknown"
+  const raw = stringifyForHistory(part.input).trim()
+  let input = raw.length <= TOOL_CALL_INPUT_MAX_CHARS ? redactSecrets(raw) : redactHead(raw, TOOL_CALL_INPUT_MAX_CHARS)
+  if (raw.length > TOOL_CALL_INPUT_MAX_CHARS || input.length > TOOL_CALL_INPUT_MAX_CHARS) {
+    input = `${input.slice(0, TOOL_CALL_INPUT_MAX_CHARS)}${HANDOFF_TRUNCATION_MARKER}`
+  }
+  return `[Tool call ${name}]: ${indentToolBody(escapeForgedLineStarts(input))}`
+}
+
+function toolResultLine(part: any): string {
+  const name = typeof part.toolName === "string" && part.toolName ? part.toolName : "unknown"
+  const { text, isError } = toolResultOutputText(part.output)
+  const body = escapeForgedLineStarts(cutAndRedact(text.trim(), TOOL_RESULT_OUTPUT_MAX_CHARS))
+  return `[Tool result ${name}${isError ? " (error)" : ""}]: ${indentToolBody(body) || "(no output)"}`
+}
+
+/**
+ * Renders one message as history lines in part order: text runs become one
+ * `[Historical user|assistant]` line, each tool call and tool result its own
+ * line. Reasoning, files and approval parts are dropped.
+ */
+function historyLinesWithToolEvidence(msg: LanguageModelV3Prompt[number]): string[] {
+  const lines: string[] = []
+  if (!Array.isArray(msg.content)) return lines
+  const label = msg.role === "user" ? "[Historical user]" : "[Historical assistant]"
+  let textRun: string[] = []
+  const flushText = () => {
+    if (textRun.length > 0) lines.push(`${label}: ${escapeForgedLineStarts(textRun.join("\n"))}`)
+    textRun = []
+  }
+  for (const part of msg.content as readonly any[]) {
+    if (!part || typeof part !== "object") continue
+    if (part.type === "text" && msg.role !== "tool") {
+      if (typeof part.text === "string" && part.text.trim()) textRun.push(part.text.trim())
+      continue
+    }
+    if (part.type === "tool-call") {
+      flushText()
+      lines.push(toolCallLine(part))
+      continue
+    }
+    if (part.type === "tool-result") {
+      flushText()
+      lines.push(toolResultLine(part))
+    }
+  }
+  flushText()
+  return lines
 }
 
 function isCompactionCheckpointLine(line: string): boolean {
@@ -807,23 +1179,45 @@ function isCompactionCheckpointLine(line: string): boolean {
   )
 }
 
+const HISTORY_TEXT_LINE = /^\[Historical (?:user|assistant)\]: /
+
+/**
+ * Only `[Historical user|assistant]` text lines may hold a compaction
+ * checkpoint; a tool call or tool result that quotes one never takes the pin.
+ */
+function isCheckpointCandidate(line: string): boolean {
+  return HISTORY_TEXT_LINE.test(line) && isCompactionCheckpointLine(line)
+}
+
 function trimOverBudgetLine(line: string, budget: number): string | undefined {
   if (budget <= HANDOFF_TRUNCATION_MARKER.length + 2) return undefined
   const allowed = budget - HANDOFF_TRUNCATION_MARKER.length - 2
   // For an oversized `<conversation-checkpoint>`, preserve `<summary>...</summary>`
   // at the top and keep the *tail* of `<recent-context>` (newest turns) instead of
   // chopping off the end where the latest user state lives.
+  // The kept tail starts a new line after the marker, possibly mid-line, so its
+  // first line is escaped too; one character is reserved for that escape.
+  const checkpoint = isCheckpointCandidate(line)
   const summaryEnd = line.indexOf("</summary>")
-  if (summaryEnd !== -1 && line.includes("<conversation-checkpoint>")) {
+  if (checkpoint && summaryEnd !== -1 && line.includes("<conversation-checkpoint>")) {
     const headEnd = summaryEnd + "</summary>".length
     if (headEnd < allowed - 32) {
       const head = line.slice(0, headEnd)
-      const tailBudget = Math.max(0, allowed - head.length - 1)
+      const tailBudget = Math.max(0, allowed - head.length - 2)
       const tail = line.slice(Math.max(headEnd, line.length - tailBudget))
-      return `${head}${HANDOFF_TRUNCATION_MARKER}\n${tail}`
+      return `${head}${HANDOFF_TRUNCATION_MARKER}\n${escapeForgedLineStart(tail)}`
     }
   }
-  return `${line.slice(0, allowed)}${HANDOFF_TRUNCATION_MARKER}`
+  if (checkpoint) {
+    return `${line.slice(0, allowed)}${HANDOFF_TRUNCATION_MARKER}`
+  }
+  // A cut turn keeps a short head (its label and opening) and a longer tail,
+  // where the outcome ("done", "tests pass", "exit 0") usually is.
+  const kept = Math.max(0, allowed - 2)
+  const headChars = Math.floor(kept * CUT_HEAD_SHARE)
+  const tailChars = kept - headChars
+  const tail = tailChars > 0 ? line.slice(line.length - tailChars) : ""
+  return `${line.slice(0, headChars)}${HANDOFF_TRUNCATION_MARKER}\n${escapeForgedLineStart(tail)}`
 }
 
 /**
@@ -833,12 +1227,24 @@ function trimOverBudgetLine(line: string, budget: number): string | undefined {
  * tool calls, tool results, schemas, todos, and approvals — followed by the
  * latest raw user prompt + attachments. Zero `<workspace_tools_bridge>`,
  * zero OpenCode system prompt, zero tool schema injection.
+ * With `includeToolEvidence`, tool calls and tool results are also kept, as
+ * compact `[Tool call]` / `[Tool result]` text lines under the same budget.
  */
 export function buildTextOnlyHandoffPromptBlocks(
   prompt: LanguageModelV3Prompt,
-  options?: { readonly maxChars?: number },
+  options?: {
+    readonly maxChars?: number
+    /**
+     * Also replay tool calls and tool results as `[Tool call]` / `[Tool result]`
+     * text lines. Used for `generate` requests, where the /goal judge must see
+     * command output, not only the assistant's claims about it.
+     */
+    readonly includeToolEvidence?: boolean
+  },
 ): AcpContentBlock[] {
   const maxChars = options?.maxChars ?? 16_000
+  const includeToolEvidence = options?.includeToolEvidence === true
+  const header = includeToolEvidence ? TOOL_EVIDENCE_HANDOFF_HEADER : TEXT_ONLY_HANDOFF_HEADER
   const nonSystem = prompt.filter((m) => m.role !== "system")
   if (nonSystem.length === 0) {
     return [{ type: "text", text: "Continue." }]
@@ -847,10 +1253,15 @@ export function buildTextOnlyHandoffPromptBlocks(
 
   const lines: string[] = []
   for (const msg of priorMsgs) {
-    if (msg.role !== "user" && msg.role !== "assistant") continue
+    const replayable = msg.role === "user" || msg.role === "assistant" || (includeToolEvidence && msg.role === "tool")
+    if (!replayable) continue
     // Local plugin status/cooldown notices are harness output, not conversation
     // history — never send them upstream as `[Historical assistant]` lines.
     if (isLocalStatusMessage(msg as any)) continue
+    if (includeToolEvidence) {
+      lines.push(...historyLinesWithToolEvidence(msg))
+      continue
+    }
     const text = extractHistoryText(msg)
     if (!text) continue
     lines.push(msg.role === "user" ? `[Historical user]: ${text}` : `[Historical assistant]: ${text}`)
@@ -858,17 +1269,54 @@ export function buildTextOnlyHandoffPromptBlocks(
 
   // Newest-first budget: drop oldest non-checkpoint lines first so the latest
   // compaction checkpoint summary survives alongside the newest turns.
-  const framingOverhead = TEXT_ONLY_HANDOFF_HEADER.length
+  const framingOverhead = header.length
   const budget = Math.max(0, maxChars - framingOverhead)
   let total = lines.reduce((sum, l) => sum + l.length + 2, 0)
   let pinnedCheckpointIdx = -1
   for (let i = lines.length - 1; i >= 0; i--) {
-    if (isCompactionCheckpointLine(lines[i])) {
+    if (isCheckpointCandidate(lines[i])) {
       pinnedCheckpointIdx = i
       break
     }
   }
+  // A large checkpoint must not evict the turns that came after it. Any
+  // checkpoint form is capped so the newer lines keep at least
+  // NEWER_LINES_BUDGET_SHARE of the budget (or all of their size, if smaller).
+  // The <conversation-checkpoint> form is trimmed further, to the room the
+  // newer lines leave, but not below CHECKPOINT_BUDGET_SHARE or its summary.
+  // Other forms are only cut as far as the newer lines' reserve requires.
+  if (pinnedCheckpointIdx !== -1 && pinnedCheckpointIdx < lines.length - 1 && total > budget) {
+    const afterTotal = lines.slice(pinnedCheckpointIdx + 1).reduce((sum, l) => sum + l.length + 2, 0)
+    const checkpoint = lines[pinnedCheckpointIdx]
+    const newerReserve = Math.min(afterTotal, Math.floor(budget * NEWER_LINES_BUDGET_SHARE))
+    const reserveCap = budget - newerReserve
+    let checkpointCap = reserveCap
+    const summaryEnd = checkpoint.indexOf("</summary>")
+    if (checkpoint.includes("<conversation-checkpoint>") && summaryEnd !== -1) {
+      // Avoid cutting into <summary>: leave room for it plus a short recent-context tail.
+      const summaryRoom = summaryEnd + "</summary>".length + HANDOFF_TRUNCATION_MARKER.length + 2 + 128
+      const preferredCap = Math.max(Math.floor(budget * CHECKPOINT_BUDGET_SHARE), budget - afterTotal, summaryRoom)
+      checkpointCap = Math.min(preferredCap, reserveCap)
+    }
+    if (checkpoint.length + 2 > checkpointCap) {
+      const trimmed = trimOverBudgetLine(checkpoint, checkpointCap)
+      if (trimmed !== undefined) {
+        lines[pinnedCheckpointIdx] = trimmed
+        total -= checkpoint.length - trimmed.length
+      }
+    }
+  }
   while (lines.length > 1 && total > budget) {
+    // Only the checkpoint and the newest turn are left: cut the newest turn to
+    // fit rather than dropping it. Fall back to dropping it when no room is left.
+    if (pinnedCheckpointIdx === 0 && lines.length === 2) {
+      const trimmed = trimOverBudgetLine(lines[1], budget - (lines[0].length + 2))
+      if (trimmed !== undefined) {
+        total -= lines[1].length - trimmed.length
+        lines[1] = trimmed
+        break
+      }
+    }
     const dropIdx =
       pinnedCheckpointIdx === 0 && lines.length > 1 ? 1 : 0
     const [dropped] = lines.splice(dropIdx, 1)
@@ -889,7 +1337,7 @@ export function buildTextOnlyHandoffPromptBlocks(
   if (lines.length > 0) {
     blocks.push({
       type: "text",
-      text: `${TEXT_ONLY_HANDOFF_HEADER}\n${lines.join("\n\n")}\n`,
+      text: `${header}\n${lines.join("\n\n")}\n`,
     })
   }
 
