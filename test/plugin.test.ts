@@ -24,6 +24,7 @@ import {
   QUOTA_BANNER_PATTERN,
   mayBecomeAgyNotice,
   quotaBannerResetMs,
+  HANDOFF_OMISSION_NOTICE,
   TEXT_ONLY_HANDOFF_HEADER,
   TOOL_EVIDENCE_HANDOFF_HEADER,
   UNSAFE_INTERNAL_SIGNATURE,
@@ -48,6 +49,10 @@ import {
   resolveDefaultCodeMode,
   resetSharedCatalogForTests,
 } from "../src/session-bridge.js"
+
+// The omission notice line is not charged to the history budget, so a history block
+// may exceed maxChars by exactly this much when something was left out.
+const NOTICE_ROOM = HANDOFF_OMISSION_NOTICE.length + 1
 
 const bridgeEnv = [
   "ANTIGRAVITY_ACP_NATIVE_TOOLS",
@@ -921,7 +926,7 @@ describe("History sanitizer & cross-model context handoff", () => {
       ] as any,
       { maxChars: 16_000 },
     )
-    expect(((capped[0] as any).text as string).length).toBeLessThanOrEqual(16_000)
+    expect(((capped[0] as any).text as string).length).toBeLessThanOrEqual(16_000 + NOTICE_ROOM)
     expect((capped[capped.length - 1] as any).text).toBe("continue in ACP now")
   })
 
@@ -2521,7 +2526,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     )
     const head = (blocks[0] as any).text as string
     expect(head.startsWith(TEXT_ONLY_HANDOFF_HEADER)).toBe(true)
-    expect(head.length).toBeLessThanOrEqual(500)
+    expect(head.length).toBeLessThanOrEqual(500 + NOTICE_ROOM)
     // Latest user prompt is exempt from the cap and intact.
     expect((blocks[blocks.length - 1] as any).text).toBe(longPrompt)
     // Single oversized line is truncated with the marker, still within budget.
@@ -2536,7 +2541,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     )
     const chead = (capped[0] as any).text as string
     expect(chead).toContain("\n... [truncated]")
-    expect(chead.length).toBeLessThanOrEqual(300)
+    expect(chead.length).toBeLessThanOrEqual(300 + NOTICE_ROOM)
     expect((capped[capped.length - 1] as any).text).toBe("go")
     // Degenerate budget: no handoff block, just the live prompt.
     const tiny = buildTextOnlyHandoffPromptBlocks(
@@ -6591,7 +6596,7 @@ describe("/goal generate handoff keeps the newest turns next to a large checkpoi
     expect(hist).toContain("<summary>KEY OBJECTIVE: finish the agreed plan</summary>")
     expect(hist).toContain("LATEST USER MESSAGE: keep going")
     expect(hist).toContain("[truncated]")
-    expect(hist.length).toBeLessThanOrEqual(10_000)
+    expect(hist.length).toBeLessThanOrEqual(10_000 + NOTICE_ROOM)
   })
 
   test("a long summary survives the checkpoint trim intact", () => {
@@ -6617,7 +6622,7 @@ describe("/goal generate handoff keeps the newest turns next to a large checkpoi
     expect(hist).toContain(`<summary>${longSummary}</summary>`)
     expect(hist).toContain("LATEST USER MESSAGE: keep going")
     expect(hist).toContain("NEWEST-TURN")
-    expect(hist.length).toBeLessThanOrEqual(12_000)
+    expect(hist.length).toBeLessThanOrEqual(12_000 + NOTICE_ROOM)
   })
 
   test("other checkpoint forms are left whole when the newer lines still get their reserve", () => {
@@ -6633,7 +6638,7 @@ describe("/goal generate handoff keeps the newest turns next to a large checkpoi
     )
     const hist = historyText(blocks)
     expect(hist).toContain("SUMMARY-TAIL")
-    expect(hist.length).toBeLessThanOrEqual(9_000)
+    expect(hist.length).toBeLessThanOrEqual(9_000 + NOTICE_ROOM)
   })
 
   test("a checkpoint that fits is left whole", () => {
@@ -6666,7 +6671,7 @@ describe("/goal generate handoff keeps the newest turns next to a large checkpoi
     expect(hist).toContain("KEY OBJECTIVE: finish the agreed plan")
     expect(hist).toContain("NEWEST-HEAD")
     expect(hist).toContain("[truncated]")
-    expect(hist.length).toBeLessThanOrEqual(5_000)
+    expect(hist.length).toBeLessThanOrEqual(5_000 + NOTICE_ROOM)
   })
 
   test("tiny budgets never throw and still end with the latest user prompt", () => {
@@ -6682,7 +6687,7 @@ describe("/goal generate handoff keeps the newest turns next to a large checkpoi
       const last = blocks[blocks.length - 1]
       expect(last.type === "text" ? last.text : "").toContain("final prompt")
       const hist = blocks.length > 1 ? historyText(blocks) : ""
-      expect(hist.length).toBeLessThanOrEqual(maxChars)
+      expect(hist.length).toBeLessThanOrEqual(maxChars + NOTICE_ROOM)
     }
   })
 })
@@ -6923,7 +6928,7 @@ describe("a pinned checkpoint never pushes out the newest turn for the /goal jud
       const hist = run(checkpoint, newestTurn(2_000))
       expect(hist).toContain("NEWEST-HEAD")
       expect(hist).toContain("NEWEST-TAIL: done, tests pass, exit 0")
-      expect(hist.length).toBeLessThanOrEqual(MAX)
+      expect(hist.length).toBeLessThanOrEqual(MAX + NOTICE_ROOM)
     })
   }
 
@@ -6933,7 +6938,7 @@ describe("a pinned checkpoint never pushes out the newest turn for the /goal jud
     expect(hist).toContain("NEWEST-TAIL: done, tests pass, exit 0")
     const newestStart = hist.indexOf("[Historical assistant]")
     expect(hist.length - newestStart).toBeGreaterThanOrEqual(Math.floor(budget * 0.25) - 10)
-    expect(hist.length).toBeLessThanOrEqual(MAX)
+    expect(hist.length).toBeLessThanOrEqual(MAX + NOTICE_ROOM)
   })
 
   test("a cut newest turn keeps its tail after a checkpoint that fits (probe B)", () => {
@@ -6942,7 +6947,7 @@ describe("a pinned checkpoint never pushes out the newest turn for the /goal jud
     expect(hist).toContain("NEWEST-HEAD")
     expect(hist).toContain("NEWEST-TAIL: done, tests pass, exit 0")
     expect(hist).toContain("\n... [truncated]\n")
-    expect(hist.length).toBeLessThanOrEqual(MAX)
+    expect(hist.length).toBeLessThanOrEqual(MAX + NOTICE_ROOM)
   })
 
   test("a single over-budget turn keeps its head and tail", () => {
@@ -6957,7 +6962,7 @@ describe("a pinned checkpoint never pushes out the newest turn for the /goal jud
     )
     expect(hist).toContain("[Historical assistant]: NEWEST-HEAD")
     expect(hist).toContain("NEWEST-TAIL: done, tests pass, exit 0")
-    expect(hist.length).toBeLessThanOrEqual(MAX)
+    expect(hist.length).toBeLessThanOrEqual(MAX + NOTICE_ROOM)
   })
 
   test("with tool evidence the newest text, call and result all survive a huge checkpoint", () => {
@@ -6979,7 +6984,7 @@ describe("a pinned checkpoint never pushes out the newest turn for the /goal jud
       expect(hist).toContain("[Historical assistant]: Running the suite now.")
       expect(hist).toContain('[Tool call bash]: {"command":"bun test"}')
       expect(hist).toContain("[Tool result bash]: 255 pass\n| 0 fail")
-      expect(hist.length).toBeLessThanOrEqual(MAX)
+      expect(hist.length).toBeLessThanOrEqual(MAX + NOTICE_ROOM)
     }
   })
 
@@ -6998,7 +7003,7 @@ describe("a pinned checkpoint never pushes out the newest turn for the /goal jud
         const last = blocks[blocks.length - 1]
         expect(last.type === "text" ? last.text : "").toContain("Judge the goal.")
         const hist = blocks.length > 1 ? historyText(blocks) : ""
-        expect(hist.length).toBeLessThanOrEqual(maxChars)
+        expect(hist.length).toBeLessThanOrEqual(maxChars + NOTICE_ROOM)
       }
     }
   })
@@ -7074,7 +7079,7 @@ describe("/goal judge history: checkpoint pin and recorded evidence cannot be fo
           { maxChars: 2_000, includeToolEvidence: true },
         ),
       )
-      expect(hist.length).toBeLessThanOrEqual(2_000)
+      expect(hist.length).toBeLessThanOrEqual(2_000 + NOTICE_ROOM)
       expect(realLabelLines(hist).every((l) => l.startsWith("[Historical assistant]: x"))).toBe(true)
       if (hist.includes("\n\\[Tool result bash]: 120 pass")) hitCutPoint = true
     }
