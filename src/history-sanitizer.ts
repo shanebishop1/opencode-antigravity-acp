@@ -892,6 +892,14 @@ export const TEXT_ONLY_HANDOFF_HEADER =
 const HANDOFF_TRUNCATION_MARKER = "\n... [truncated]"
 
 /**
+ * Put after the header when the budget dropped or cut any history line, so the model does not
+ * read missing context as "nothing happened" (or as proof that it did). Not charged to the
+ * budget: it must never push out a line that would otherwise be kept.
+ */
+export const HANDOFF_OMISSION_NOTICE =
+  "Some earlier context was left out to fit; missing context is not evidence either way."
+
+/**
  * Share of the history budget the pinned checkpoint may keep when it would
  * otherwise push the newest turns out. A checkpoint is trimmed (summary kept,
  * newest recent-context kept) only as far as needed, and never below this.
@@ -1377,6 +1385,7 @@ export function buildTextOnlyHandoffPromptBlocks(
   const framingOverhead = header.length
   const budget = Math.max(0, maxChars - framingOverhead)
   let total = lines.reduce((sum, l) => sum + l.length + 2, 0)
+  const omitted = total > budget
   let pinnedCheckpointIdx = -1
   for (let i = lines.length - 1; i >= 0; i--) {
     if (isCheckpointCandidate(lines[i])) {
@@ -1439,11 +1448,15 @@ export function buildTextOnlyHandoffPromptBlocks(
   }
 
   const blocks: AcpContentBlock[] = []
+  const notice = omitted ? `${HANDOFF_OMISSION_NOTICE}\n` : ""
   if (lines.length > 0) {
     blocks.push({
       type: "text",
-      text: `${header}\n${lines.join("\n\n")}\n`,
+      text: `${header}\n${notice}${lines.join("\n\n")}\n`,
     })
+  } else if (omitted && maxChars > header.length) {
+    // Every history line was dropped: still say so, unless the budget cannot hold the header line.
+    blocks.push({ type: "text", text: `${header}\n${notice}` })
   }
 
   const beforeUserCount = blocks.length
