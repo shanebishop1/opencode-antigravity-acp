@@ -102,6 +102,16 @@ describe("history handoff omission notice", () => {
     expect(JSON.stringify(blocks)).toContain("now")
   })
 
+  test("at the header-size boundary the block stays within maxChars plus the notice line", () => {
+    const msgs = [assistant("Y".repeat(500)), user("now")] as any
+    const atHeader = buildTextOnlyHandoffPromptBlocks(msgs, { maxChars: TEXT_ONLY_HANDOFF_HEADER.length })
+    expect(JSON.stringify(atHeader)).not.toContain(TEXT_ONLY_HANDOFF_HEADER)
+    const maxChars = TEXT_ONLY_HANDOFF_HEADER.length + 1
+    const text = firstText(buildTextOnlyHandoffPromptBlocks(msgs, { maxChars }))
+    expect(text).toBe(`${TEXT_ONLY_HANDOFF_HEADER}\n${NOTICE}\n`)
+    expect(text.length).toBeLessThanOrEqual(maxChars + NOTICE.length + 1)
+  })
+
   test("the goal-judge form (tool evidence) gets the same notice", () => {
     const blocks = buildTextOnlyHandoffPromptBlocks(
       [user("Z".repeat(4000)), assistant("claim: tests pass"), user("judge")] as any,

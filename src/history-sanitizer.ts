@@ -1454,8 +1454,8 @@ export function buildTextOnlyHandoffPromptBlocks(
       type: "text",
       text: `${header}\n${notice}${lines.join("\n\n")}\n`,
     })
-  } else if (omitted && maxChars >= header.length) {
-    // Every history line was dropped: still say so, unless the budget cannot hold the header.
+  } else if (omitted && maxChars > header.length) {
+    // Every history line was dropped: still say so, unless the budget cannot hold the header line.
     blocks.push({ type: "text", text: `${header}\n${notice}` })
   }
 
