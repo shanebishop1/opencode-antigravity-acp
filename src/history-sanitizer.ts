@@ -380,6 +380,49 @@ export function extractToolResultsFromPrompt(
   return results
 }
 
+/**
+ * OpenCode takes images and other media out of a step's tool results and sends
+ * them in one user message right after the results, opened by this line.
+ */
+const TOOL_MEDIA_INTRO = "Attached media from tool result:"
+
+export interface ToolMedia {
+  readonly blocks: AcpContentBlock[]
+  /** The user messages `agy` has once it took the blocks, so none is sent again. */
+  readonly delivered: TrailingUserRunInfo
+}
+
+/**
+ * That message for the results of `callIds`, or `undefined`. It must reach `agy`
+ * as a prompt: `agy` writes media in MCP results to disk and shows the model
+ * only the path.
+ */
+export function toolMedia(
+  prompt: LanguageModelV3Prompt,
+  callIds: ReadonlySet<string>,
+): ToolMedia | undefined {
+  let next = prompt.findLastIndex(
+    (msg) =>
+      msg.role === "tool" &&
+      msg.content.some((part) => part.type === "tool-result" && callIds.has(part.toolCallId)),
+  )
+  if (next < 0) return undefined
+  while (prompt[next]?.role === "tool") next++
+  const msg = prompt[next]
+  if (msg?.role !== "user") return undefined
+  const [intro, ...media] = msg.content
+  if (intro?.type !== "text" || intro.text !== TOOL_MEDIA_INTRO || media.length === 0) return undefined
+  const blocks: AcpContentBlock[] = [
+    { type: "text", text: "Attached media from the tool results above (not a new message from the user):" },
+  ]
+  for (const part of media) {
+    // The name tells the images of one step apart.
+    if (part.type === "file" && part.filename) blocks.push({ type: "text", text: part.filename })
+    appendUserMessagesBlocks(blocks, [{ role: "user", content: [part] }])
+  }
+  return { blocks, delivered: inspectTrailingUserRun(prompt.slice(0, next + 1)) }
+}
+
 function formatToolResultOutput(output: LanguageModelV3ToolResultOutput): {
   text: string
   isError: boolean
