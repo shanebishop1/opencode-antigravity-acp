@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
-import { toolMediaBlocks } from "../src/history-sanitizer"
+import { buildThinAcpPromptBlocks, toolMedia } from "../src/history-sanitizer"
 import { SessionBridgeManager } from "../src/session-bridge"
 
 const PNG = Buffer.from("bytes of a").toString("base64")
@@ -16,7 +16,7 @@ const file = (filename: string, mediaType: string, b64: string) => ({
 })
 /** As OpenCode 2.5.1 sends the media of a step's tool results. */
 const media = (...files: unknown[]) => ({ role: "user", content: [text("Attached media from tool result:"), ...files] })
-const blocks = (prompt: unknown[], ...ids: string[]) => toolMediaBlocks(prompt as any, new Set(ids))
+const blocks = (prompt: unknown[], ...ids: string[]) => toolMedia(prompt as any, new Set(ids))?.blocks
 
 describe("media of tool results as prompt blocks", () => {
   test("each image comes with its name", () => {
@@ -46,7 +46,7 @@ describe("media of tool results as prompt blocks", () => {
 describe("showing an opened image to the model", () => {
   type Settle = { resolve: (value: unknown) => void; reject: (error: Error) => void }
 
-  async function openImage() {
+  async function openImage(tool: "read" | "question" = "read") {
     const sent: any[][] = []
     const prompts: Settle[] = []
     const ctx = {
@@ -80,13 +80,16 @@ describe("showing an opened image to the model", () => {
     const answered = (bridge as any)
       .handleIncomingMcpCall("images", "read", { path: "a.png" }, new AbortController().signal)
       .then((value: any) => { answer = value })
+    if (tool === "question") {
+      for (const pending of session.activeTurn.pendingMcpCalls.values()) pending.userQuestion = true
+    }
     ;(bridge as any).tryFlushToolCalls(session, session.activeTurn)
     const call = (await drain(first)).find((part) => part.type === "tool-call")
     const second = (await lm.doStream({
       prompt: [user, result(call.toolCallId), media(file("a.png", "image/png", PNG))], headers,
     } as any)).stream
     await new Promise((resolve) => setTimeout(resolve, 5))
-    return { bridge, sent, prompts, answered, answer: () => answer, rest: drain(second) }
+    return { bridge, session, sent, prompts, toolCallId: call.toolCallId, answered, answer: () => answer, rest: drain(second) }
   }
 
   test("the image is sent first, the result follows once agy has it, and the last prompt ends the turn", async () => {
@@ -95,15 +98,17 @@ describe("showing an opened image to the model", () => {
       expect(run.sent).toHaveLength(2)
       expect(run.sent[1].at(-1)).toEqual({ type: "image", data: PNG, mimeType: "image/png" })
       expect(run.answer()).toBeUndefined()
-      run.prompts[0].resolve({ stopReason: "end_turn" })
+      run.prompts[0].resolve({ stopReason: "end_turn", usage: { outputTokens: 7 } })
       await run.answered
       expect(run.answer()).toEqual({ content: [text("Image read successfully")], isError: false })
       let ended = false
       void run.rest.then(() => { ended = true })
       await new Promise((resolve) => setTimeout(resolve, 5))
       expect(ended).toBe(false)
-      run.prompts[1].resolve({ stopReason: "end_turn" })
-      expect((await run.rest).at(-1)?.finishReason?.unified).toBe("stop")
+      run.prompts[1].resolve({ stopReason: "end_turn", usage: { outputTokens: 5 } })
+      const end = (await run.rest).at(-1)
+      expect(end?.finishReason?.unified).toBe("stop")
+      expect(end?.usage.outputTokens.total).toBe(12)
     } finally {
       await run.bridge.disposeAll()
     }
@@ -117,6 +122,60 @@ describe("showing an opened image to the model", () => {
       expect(run.answer().content[0].text).toContain("could not be shown to you: image too large")
       run.prompts[0].resolve({ stopReason: "end_turn" })
       expect((await run.rest).at(-1)?.finishReason?.unified).toBe("stop")
+    } finally {
+      await run.bridge.disposeAll()
+    }
+  })
+
+  test("an image agy already has is not sent again when the user steers", async () => {
+    const run = await openImage()
+    try {
+      const history = [user, result(run.toolCallId), media(file("a.png", "image/png", PNG))]
+      const next = [...history, { role: "user", content: [text("Stop, look at b")] }]
+      const resend = () =>
+        buildThinAcpPromptBlocks(next as any, { alreadyDelivered: run.session.lastDeliveredUserTail.run })
+      expect(resend()).toEqual([{ type: "text", text: "Stop, look at b" }])
+      run.prompts[1].reject(new Error("image too large"))
+      await run.answered
+      expect(resend().some((block) => block.type === "image")).toBe(true)
+    } finally {
+      await run.bridge.disposeAll()
+    }
+  })
+
+  test("a steer that crosses a refusal keeps following the prompt that still runs", async () => {
+    const run = await openImage()
+    try {
+      ;(run.bridge as any).yieldTurnForSteer(run.session, run.session.activeTurn)
+      run.prompts[1].reject(new Error("image too large"))
+      await run.answered
+      expect(run.session.settlingPrompt).toBeDefined()
+      expect(run.session.steeredPrompt).toBe(run.session.settlingPrompt)
+    } finally {
+      await run.bridge.disposeAll()
+    }
+  })
+
+  test("a refusal never changes a question's answer", async () => {
+    const run = await openImage("question")
+    try {
+      run.prompts[1].reject(new Error("waiting for an answer"))
+      await run.answered
+      expect(run.answer().content).toEqual([text("Image read successfully")])
+    } finally {
+      await run.bridge.disposeAll()
+    }
+  })
+
+  test("a quota error that arrives with the earlier prompt's end fails the turn", async () => {
+    const run = await openImage()
+    try {
+      run.prompts[1].reject(new Error("RESOURCE_EXHAUSTED (code 429)"))
+      run.prompts[0].resolve({ stopReason: "end_turn" })
+      await run.answered
+      expect(run.answer().content).toEqual([text("Image read successfully")])
+      const end = await run.rest.then((parts) => parts.at(-1), (error) => ({ type: "error", error }))
+      expect(end?.type).toBe("error")
     } finally {
       await run.bridge.disposeAll()
     }

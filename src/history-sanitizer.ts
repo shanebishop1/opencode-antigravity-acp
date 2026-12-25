@@ -386,15 +386,21 @@ export function extractToolResultsFromPrompt(
  */
 const TOOL_MEDIA_INTRO = "Attached media from tool result:"
 
+export interface ToolMedia {
+  readonly blocks: AcpContentBlock[]
+  /** The user messages `agy` has once it took the blocks, so none is sent again. */
+  readonly delivered: TrailingUserRunInfo
+}
+
 /**
- * That message for the results of `callIds`, as prompt blocks, or `undefined`.
- * It must reach `agy` as a prompt: `agy` writes media in MCP results to disk
- * and shows the model only the path.
+ * That message for the results of `callIds`, or `undefined`. It must reach `agy`
+ * as a prompt: `agy` writes media in MCP results to disk and shows the model
+ * only the path.
  */
-export function toolMediaBlocks(
+export function toolMedia(
   prompt: LanguageModelV3Prompt,
   callIds: ReadonlySet<string>,
-): AcpContentBlock[] | undefined {
+): ToolMedia | undefined {
   let next = prompt.findLastIndex(
     (msg) =>
       msg.role === "tool" &&
@@ -414,7 +420,7 @@ export function toolMediaBlocks(
     if (part.type === "file" && part.filename) blocks.push({ type: "text", text: part.filename })
     appendUserMessagesBlocks(blocks, [{ role: "user", content: [part] }])
   }
-  return blocks
+  return { blocks, delivered: inspectTrailingUserRun(prompt.slice(0, next + 1)) }
 }
 
 function formatToolResultOutput(output: LanguageModelV3ToolResultOutput): {

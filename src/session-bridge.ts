@@ -24,7 +24,6 @@ import {
   type AcpPermissionOutcome,
   type AcpPermissionRequestParams,
   type AcpProcessOptions,
-  type AcpContentBlock,
   type AcpPromptResult,
   type AcpSessionUpdate,
 } from "./acp-client.js"
@@ -41,7 +40,8 @@ import {
   buildThinAcpPromptBlocks,
   extractCompactionCheckpointFingerprint,
   extractToolResultsFromPrompt,
-  toolMediaBlocks,
+  toolMedia,
+  type ToolMedia,
   hasUnseenNonAcpAssistantHistory,
   agyNoticeHoldStart,
   quotaBannerResetMs,
@@ -230,8 +230,10 @@ interface ActiveTurn {
    * model at the next step. Settles at that point, or after a short limit. When
    * `agy` refuses it, the earlier prompt goes on and the result is the reason.
    */
-  sendFollowUp?: (blocks: AcpContentBlock[]) => Promise<string | undefined>
+  sendFollowUp?: (media: ToolMedia) => Promise<string | undefined>
   promptResult?: AcpPromptResult
+  /** Summed over the prompts of the turn. */
+  usage?: AcpPromptResult["usage"]
   promptError?: Error
 }
 
@@ -511,6 +513,19 @@ function normalizeCatalog(models: readonly AcpDiscoveredModel[]): readonly AcpDi
 
 function catalogSignature(models: readonly AcpDiscoveredModel[]): string {
   return JSON.stringify(models.map((m) => [m.id, m.name, m.family, m.defaultAcpModelId, m.variants]))
+}
+
+function addUsage(
+  sum: AcpPromptResult["usage"],
+  next: AcpPromptResult["usage"],
+): AcpPromptResult["usage"] {
+  if (!sum || !next) return next ?? sum
+  const total: Record<string, unknown> = { ...sum }
+  for (const [key, value] of Object.entries(next)) {
+    const before = total[key]
+    total[key] = typeof before === "number" && typeof value === "number" ? before + value : value
+  }
+  return total
 }
 
 function buildUsage(
@@ -1820,7 +1835,7 @@ export class SessionBridgeManager {
     this.emitPart(turn, {
       type: "finish",
       finishReason: { unified: "stop", raw: "steered" },
-      usage: buildUsage(turn.promptResult?.usage, s.lastContextUsed),
+      usage: buildUsage(turn.usage, s.lastContextUsed),
       providerMetadata: finishMeta,
     })
     const ctrl = this.detachController(turn)
@@ -1957,7 +1972,7 @@ export class SessionBridgeManager {
     this.emitPart(turn, {
       type: "finish",
       finishReason: { unified: "stop", raw: rawFinish },
-      usage: buildUsage(turn.promptResult?.usage, s.lastContextUsed),
+      usage: buildUsage(turn.usage, s.lastContextUsed),
       ...meta,
     })
     const ctrl = this.detachController(turn)
@@ -3612,7 +3627,7 @@ export class SessionBridgeManager {
     this.emitPart(turn, {
       type: "finish",
       finishReason: { unified, raw: stopReason ?? "end_turn" },
-      usage: buildUsage(turn.promptResult?.usage, s.lastContextUsed),
+      usage: buildUsage(turn.usage, s.lastContextUsed),
       providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
     })
 
@@ -4082,7 +4097,7 @@ export class SessionBridgeManager {
           if (matchedResults.size > 0) {
             // Media goes first and the results wait until agy has it, or the
             // model would take its next step without seeing the image.
-            const media = toolMediaBlocks(options.prompt, existingTurn.dispatchedCallIds)
+            const media = toolMedia(options.prompt, existingTurn.dispatchedCallIds)
             const mediaTaken =
               media && !existingTurn.promptSettled ? existingTurn.sendFollowUp?.(media) : undefined
             const stream = bridge.createBoundStream(s, existingTurn, options.abortSignal, (controller) => {
@@ -4111,7 +4126,8 @@ export class SessionBridgeManager {
                       content: [
                         {
                           type: "text",
-                          text: refused
+                          // A question's answers are parsed: never add to them.
+                          text: refused && !pending.userQuestion
                             ? `${res.text}\n[The attached media could not be shown to you: ${refused}]`
                             : res.text,
                         },
@@ -4607,6 +4623,7 @@ export class SessionBridgeManager {
             s.settlingPrompt = tracked
             pending
               .then((res) => {
+                turn.usage = addUsage(turn.usage, res?.usage)
                 if (
                   turn.currentPrompt !== pending ||
                   turn.interrupted ||
@@ -4755,10 +4772,12 @@ export class SessionBridgeManager {
               })
           }
           trackPrompt(firstPrompt)
-          turn.sendFollowUp = (blocks) =>
+          turn.sendFollowUp = (media) =>
             new Promise((resolve) => {
               const superseded = turn.currentPrompt
               const supersededSettling = s.settlingPrompt
+              const deliveredBefore = s.lastDeliveredUserTail
+              const deliveredNow = { acpSessionId, run: media.delivered }
               let running = true
               const taken = () => {
                 running = false
@@ -4766,15 +4785,24 @@ export class SessionBridgeManager {
               }
               const limit = setTimeout(() => resolve(undefined), FOLLOW_UP_TAKEN_TIMEOUT_MS)
               superseded?.then(taken, taken).finally(() => clearTimeout(limit))
-              const pending = proc.prompt(acpSessionId, blocks)
+              // An error can arrive together with the earlier prompt's end: let
+              // that end count first, so the error is this prompt's own.
+              const pending = proc.prompt(acpSessionId, media.blocks).catch(async (err) => {
+                await new Promise((tick) => setTimeout(tick, 0))
+                throw err
+              })
               // Runs before trackPrompt's own handler, which then ignores the refusal.
               pending.catch((err) => {
                 if (!running || turn.currentPrompt !== pending) return
                 turn.currentPrompt = superseded
-                s.settlingPrompt = supersededSettling
+                if (s.settlingPrompt === settling) s.settlingPrompt = supersededSettling
+                if (s.steeredPrompt === settling) s.steeredPrompt = supersededSettling
+                if (s.lastDeliveredUserTail === deliveredNow) s.lastDeliveredUserTail = deliveredBefore
                 resolve(err instanceof Error ? err.message : String(err))
               })
               trackPrompt(pending)
+              const settling = s.settlingPrompt
+              if (s.acpSessionId === acpSessionId) s.lastDeliveredUserTail = deliveredNow
             })
         })
 
