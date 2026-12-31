@@ -35,10 +35,13 @@ describe("media of tool results as prompt blocks", () => {
     )
   })
 
-  test("only the media of the answered calls counts, never a person's own message", () => {
+  test("only what follows the answered calls counts, and a late message keeps its own words", () => {
     const own = { role: "user", content: [text("Look at this"), file("mine.png", "image/png", PNG)] }
     expect(blocks([user, result("c1")], "c1")).toBeUndefined()
-    expect(blocks([user, result("c1"), own], "c1")).toBeUndefined()
+    const ownBlocks = [text("Look at this"), { type: "image", data: PNG, mimeType: "image/png" }]
+    expect(blocks([user, result("c1"), own], "c1")).toEqual(ownBlocks)
+    const both = blocks([user, result("c1"), media(file("a.png", "image/png", PNG)), own], "c1")!
+    expect(both.slice(1)).toEqual([text("a.png"), { type: "image", data: PNG, mimeType: "image/png" }, ...ownBlocks])
     expect(blocks([user, result("c1"), media(file("a.png", "image/png", PNG)), result("c2")], "c2")).toBeUndefined()
   })
 })
@@ -46,7 +49,7 @@ describe("media of tool results as prompt blocks", () => {
 describe("showing an opened image to the model", () => {
   type Settle = { resolve: (value: unknown) => void; reject: (error: Error) => void }
 
-  async function openImage(tool: "read" | "question" = "read") {
+  async function openImage(tool: "read" | "question" = "read", after: unknown[] = [media(file("a.png", "image/png", PNG))]) {
     const sent: any[][] = []
     const prompts: Settle[] = []
     const ctx = {
@@ -86,7 +89,7 @@ describe("showing an opened image to the model", () => {
     ;(bridge as any).tryFlushToolCalls(session, session.activeTurn)
     const call = (await drain(first)).find((part) => part.type === "tool-call")
     const second = (await lm.doStream({
-      prompt: [user, result(call.toolCallId), media(file("a.png", "image/png", PNG))], headers,
+      prompt: [user, result(call.toolCallId), ...after], headers,
     } as any)).stream
     await new Promise((resolve) => setTimeout(resolve, 5))
     return { bridge, session, sent, prompts, toolCallId: call.toolCallId, answered, answer: () => answer, rest: drain(second) }
@@ -109,6 +112,31 @@ describe("showing an opened image to the model", () => {
       const end = (await run.rest).at(-1)
       expect(end?.finishReason?.unified).toBe("stop")
       expect(end?.usage.outputTokens.total).toBe(12)
+    } finally {
+      await run.bridge.disposeAll()
+    }
+  })
+
+  const finished = '<background-result kind="shell" id="sh_1" state="completed">DONE-42</background-result>'
+
+  test("a background result that arrives with the tool result reaches the model", async () => {
+    const run = await openImage("read", [{ role: "user", content: [text(finished)] }])
+    try {
+      expect(run.sent[1]).toEqual([text(finished)])
+      run.prompts[0].resolve({ stopReason: "end_turn" })
+      await run.answered
+      expect(run.answer()).toEqual({ content: [text("Image read successfully")], isError: false })
+    } finally {
+      await run.bridge.disposeAll()
+    }
+  })
+
+  test("a background result that is refused as a prompt comes with the tool result", async () => {
+    const run = await openImage("read", [{ role: "user", content: [text(finished)] }])
+    try {
+      run.prompts[1].reject(new Error("busy"))
+      await run.answered
+      expect(run.answer().content[0].text).toContain(finished)
     } finally {
       await run.bridge.disposeAll()
     }
