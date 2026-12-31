@@ -4128,7 +4128,7 @@ export class SessionBridgeManager {
                           type: "text",
                           // A question's answers are parsed: never add to them.
                           text: refused && !pending.userQuestion
-                            ? `${res.text}\n[The attached media could not be shown to you: ${refused}]`
+                            ? `${res.text}\n[The attached media could not be shown to you: ${refused}]${media?.words ? `\n${media.words}` : ""}`
                             : res.text,
                         },
                       ],
