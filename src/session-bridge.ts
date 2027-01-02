@@ -1832,9 +1832,12 @@ export class SessionBridgeManager {
     const finishMeta = turn.receivedAcpUpdate
       ? { [ACP_PROVIDER_ID]: { acp: true } }
       : { [ACP_PROVIDER_ID]: { localStatus: true } }
+    // Use unified: "other" (not "stop") so OpenCode does not mistake an empty
+    // yielded steer turn for an unexpected empty model response and inject a
+    // synthetic "Your previous response had no visible output." continuation.
     this.emitPart(turn, {
       type: "finish",
-      finishReason: { unified: "stop", raw: "steered" },
+      finishReason: { unified: "other", raw: "steered" },
       usage: buildUsage(turn.usage, s.lastContextUsed),
       providerMetadata: finishMeta,
     })

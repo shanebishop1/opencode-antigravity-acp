@@ -4813,7 +4813,7 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
     expect(cancels).toBe(0)
     expect(parts1.some((p) => p.type === "error")).toBe(false)
     expect(parts1.find((p) => p.type === "finish")?.finishReason).toEqual({
-      unified: "stop",
+      unified: "other",
       raw: "steered",
     })
 
@@ -5136,7 +5136,7 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
     expect(cancels).toBe(0)
     expect(parts.some((p) => p.type === "tool-result" && p.toolCallId === "tc-1")).toBe(true)
     expect(parts.find((p) => p.type === "finish")?.finishReason).toEqual({
-      unified: "stop",
+      unified: "other",
       raw: "steered",
     })
     await bridge.disposeAll()
@@ -5213,7 +5213,7 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
     bridge.requestSteer(sid, "msg-steer-1")
     const parts1 = await readAllParts(res1.stream)
     expect(parts1.find((p) => p.type === "finish")?.finishReason).toEqual({
-      unified: "stop",
+      unified: "other",
       raw: "steered",
     })
 
@@ -5228,7 +5228,7 @@ describe("Prose quota false-positive guard, mid-turn steering, and /btw isolatio
     } as any)
     const parts2 = await readAllParts(res2.stream)
     expect(parts2.find((p) => p.type === "finish")?.finishReason).toEqual({
-      unified: "stop",
+      unified: "other",
       raw: "steered",
     })
     expect(cancels).toBe(0)
@@ -5951,7 +5951,7 @@ describe("Core harness reliability: trailing user batches, attachments, steer sa
     })
     const parts = await readAllParts(res.stream)
     expect(cancels).toBe(0)
-    expect(parts.find((p) => p.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "steered" })
+    expect(parts.find((p) => p.type === "finish")?.finishReason).toEqual({ unified: "other", raw: "steered" })
     expect(parts.some((p) => p.type === "tool-result" && p.toolCallId === "bg-shell-1" && p.isError === false)).toBe(true)
     await bridge.disposeAll()
   })
@@ -6004,7 +6004,7 @@ describe("Core harness reliability: trailing user batches, attachments, steer sa
     bridge.requestSteer(sid, "msg-steer-early")
     const parts1 = await readAllParts(res1.stream)
     const fin1 = parts1.find((p) => p.type === "finish") as any
-    expect(fin1?.finishReason).toEqual({ unified: "stop", raw: "steered" })
+    expect(fin1?.finishReason).toEqual({ unified: "other", raw: "steered" })
     expect(fin1?.providerMetadata?.["antigravity-acp"]?.localStatus).toBe(true)
 
     // Turn 2 must STILL get the plain-text handoff (re-armed) AND both unanswered prompts!
@@ -6508,7 +6508,7 @@ describe("Core harness reliability: trailing user batches, attachments, steer sa
       message: "Running in background (Antigravity task)",
     })
     expect(parts.find((p) => p.type === "finish")?.finishReason).toEqual({
-      unified: "stop",
+      unified: "other",
       raw: "steered",
     })
     await bridge.disposeAll()
